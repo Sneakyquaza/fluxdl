@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "fluxdl"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "arboard",
  "eframe",
