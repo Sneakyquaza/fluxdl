@@ -1456,6 +1456,7 @@ impl App {
                 // Une seule fois : il faut la rechoisir pour la prochaine fois.
                 self.settings.end_action = Fin::Rien;
                 if self.capture.is_none() {
+                    store::vider();
                     store::save_queue(&store::data_dir(), QUEUE, &self.entries, &self.inconnues);
                     store::save(SETTINGS, &self.settings);
                 }
@@ -1489,14 +1490,17 @@ impl App {
 
     fn persist(&mut self, now: f64) {
         if self.capture.is_none() && now - self.last_save > 2.0 {
-            store::save_queue(&store::data_dir(), QUEUE, &self.entries, &self.inconnues);
-            store::save(SETTINGS, &self.settings);
-            if std::mem::take(&mut self.hist_sale) {
-                historique::sauver(&store::data_dir(), &self.historique);
-            }
-            if std::mem::take(&mut self.stats_sale) {
-                stats::sauver(&store::data_dir(), &self.stats);
-            }
+            // Écrit par le fil d'écriture : jamais d'attente du disque sur le fil de l'UI.
+            store::plus_tard(|| {
+                store::save_queue(&store::data_dir(), QUEUE, &self.entries, &self.inconnues);
+                store::save(SETTINGS, &self.settings);
+                if std::mem::take(&mut self.hist_sale) {
+                    historique::sauver(&store::data_dir(), &self.historique);
+                }
+                if std::mem::take(&mut self.stats_sale) {
+                    stats::sauver(&store::data_dir(), &self.stats);
+                }
+            });
             self.last_save = now;
         }
     }
@@ -5284,6 +5288,7 @@ impl eframe::App for App {
         for (_, e, effacer) in &self.orphelins {
             delete_parts(e, *effacer);
         }
+        store::vider();
         store::save_queue(&store::data_dir(), QUEUE, &self.entries, &self.inconnues);
         store::save(SETTINGS, &self.settings);
         if self.hist_sale {

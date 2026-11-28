@@ -231,6 +231,70 @@ pub fn save<T: Serialize>(name: &str, v: &T) {
 }
 
 pub fn save_in<T: Serialize>(d: &std::path::Path, name: &str, v: &T) {
+    let Ok(json) = serde_json::to_vec_pretty(v) else {
+        return;
+    };
+    let f = d.join(name);
+    if FOND.with(|c| c.get()) {
+        let mut a = verrou(&ATTENTE);
+        a.retain(|(_, p, _)| p != &f);
+        a.push((d.to_path_buf(), f, json));
+        REVEIL.notify_one();
+        drop(a);
+        ECRIVAIN.get_or_init(|| {
+            std::thread::spawn(|| loop {
+                {
+                    let mut a = verrou(&ATTENTE);
+                    while a.is_empty() {
+                        a = REVEIL.wait(a).unwrap_or_else(|e| e.into_inner());
+                    }
+                }
+                vider();
+            });
+        });
+        return;
+    }
+    let _g = verrou(&ECRITURE);
+    verrou(&ATTENTE).retain(|(_, p, _)| p != &f);
+    ecrire(d, &f, &json);
+}
+
+/// Écritures confiées au fil d'écriture (dernier contenu par fichier) : `sync_all` d'un petit
+/// fichier pendant qu'un téléchargement rapide remplit le disque peut prendre près d'une seconde
+/// (le journal attend les données en retard) ; sur le fil de l'UI, l'appli saccadait.
+static ATTENTE: std::sync::Mutex<Vec<(PathBuf, PathBuf, Vec<u8>)>> =
+    std::sync::Mutex::new(Vec::new());
+static REVEIL: std::sync::Condvar = std::sync::Condvar::new();
+/// Tenu pendant chaque écriture : une écriture directe passe après celle en cours et retire
+/// l'ancienne version en attente (jamais un vieux contenu écrit par-dessus un neuf).
+static ECRITURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ECRIVAIN: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+thread_local! {
+    static FOND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn verrou<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Les `save_in` appelés dans `f` écrivent sur un autre fil (sauvegarde périodique).
+pub fn plus_tard(f: impl FnOnce()) {
+    FOND.with(|c| c.set(true));
+    f();
+    FOND.with(|c| c.set(false));
+}
+
+/// Écrit tout de suite ce qui attend encore (avant de quitter).
+pub fn vider() {
+    let _g = verrou(&ECRITURE);
+    // Pris à part : le verrou de l'attente n'est pas gardé pendant les écritures.
+    let lot = std::mem::take(&mut *verrou(&ATTENTE));
+    for (d, f, json) in lot {
+        ecrire(&d, &f, &json);
+    }
+}
+
+fn ecrire(d: &std::path::Path, f: &std::path::Path, json: &[u8]) {
     let _ = std::fs::create_dir_all(d);
     // Jeton et cookies dedans : dossier et fichiers lisibles par l'utilisateur seul.
     #[cfg(unix)]
@@ -238,14 +302,11 @@ pub fn save_in<T: Serialize>(d: &std::path::Path, name: &str, v: &T) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
     }
-    if let Ok(json) = serde_json::to_vec_pretty(v) {
-        let f = d.join(name);
-        let _ = dlcore::engine::write_atomic(&f, &json);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600));
-        }
+    let _ = dlcore::engine::write_atomic(f, json);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(f, std::fs::Permissions::from_mode(0o600));
     }
 }
 
@@ -349,6 +410,25 @@ mod tests {
         let relu: Settings =
             serde_json::from_slice(&std::fs::read(d.join("settings.json")).unwrap()).unwrap();
         assert!(relu.tour_seen);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Lot L : sauvegarde périodique écrite par le fil d'écriture ; une écriture directe du même
+    /// fichier passe devant (jamais l'ancien contenu par-dessus) ; `vider` écrit ce qui attend.
+    #[test]
+    fn ecriture_en_fond_puis_directe() {
+        let d = std::env::temp_dir().join(format!("{APP_NAME}-fond-{}", std::process::id()));
+        let lire = |n: &str| std::fs::read_to_string(d.join(n)).unwrap_or_default();
+        for k in 0..50 {
+            plus_tard(|| {
+                save_in(&d, "a.json", &format!("vieux {k}"));
+                save_in(&d, "b.json", &k);
+            });
+            save_in(&d, "a.json", &format!("neuf {k}"));
+            vider();
+            assert_eq!(lire("a.json"), format!("\"neuf {k}\""));
+            assert_eq!(lire("b.json"), k.to_string());
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
