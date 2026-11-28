@@ -994,3 +994,49 @@ fn limite_globale_partagee_par_2_telechargements() {
     assert_eq!(total, 3 << 20);
     assert!((1.6e6..=2.4e6).contains(&v), "{:.2} Mo/s", v / 1e6);
 }
+
+#[test]
+fn gain_mesure_sur_serveur_bride_par_connexion() {
+    // 2 Mio/s par connexion, 8 connexions : la 1re travaille seule ~1 s (débit mesuré), puis les
+    // autres la rejoignent. Une seule connexion aurait mis ~6 s pour 12 Mio.
+    let taille = 12usize << 20;
+    let (_c, url, data) = serveur(taille, |c| c.rate = 2 << 20);
+    let d = dossier("gain");
+    let (p, ctl) = telecharge(&url, &d, &opts(8));
+    verifie(&p, &data);
+    let m = ctl.snapshot().mesure.expect("mesure posée à la fin");
+    let seul = m.seul.expect("pas de limite : mesuré");
+    eprintln!(
+        "réel {:.2} s, une connexion {seul:.2} s, ×{:.1}",
+        m.reel,
+        seul / m.reel
+    );
+    assert!((4.5..=8.0).contains(&seul), "une connexion : {seul:.2} s");
+    assert!(
+        (1.5..=8.0).contains(&(seul / m.reel)),
+        "×{:.1}",
+        seul / m.reel
+    );
+    // Les autres connexions ont bien attendu la mesure, puis travaillé.
+    let l = ctl.snapshot();
+    assert!(
+        l.workers[0].bytes >= (3 << 20) / 2,
+        "{}",
+        l.workers[0].bytes
+    );
+    assert!(l.workers.iter().filter(|w| w.bytes > 0).count() >= 6);
+
+    // Limite de débit active : rien de comparable.
+    let (_c, url, _) = serveur(9 << 20, |_| {});
+    let ctl = Arc::new(Control::avec_limites(vec![Arc::new(engine::Seau::new(
+        200_000_000,
+    ))]));
+    engine::run(&url, &dossier("gain_limite"), None, &opts(4), &ctl).unwrap();
+    assert_eq!(ctl.snapshot().mesure.unwrap().seul, None);
+
+    // Trop petit pour mesurer : pas de phase seule, compté comme une seule connexion (1×).
+    let (_c, url, _) = serveur(1 << 20, |_| {});
+    let (_, ctl) = telecharge(&url, &dossier("gain_petit"), &opts(4));
+    let m = ctl.snapshot().mesure.unwrap();
+    assert_eq!(m.seul, Some(m.reel));
+}

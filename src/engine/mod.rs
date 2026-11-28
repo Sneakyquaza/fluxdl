@@ -38,6 +38,15 @@ const LECTURE_MAX: Duration = Duration::from_secs(10);
 const MAX_ECHECS: u32 = 200;
 /// Redirections suivies au plus (à la main : le cookie ne suit que sur le même hôte).
 const MAX_REDIRECTIONS: usize = 8;
+/// Mesure du gain (statistiques) : la 1re connexion travaille seule `SOLO` après son premier
+/// octet, débit lu entre `SOLO_DEBUT` et `SOLO` (après la poignée de main et le gros du démarrage
+/// lent de TCP), puis les autres s'ouvrent ; sans premier octet après `SOLO_MAX`, elles partent
+/// quand même (rien de mesuré).
+const SOLO_DEBUT: Duration = Duration::from_millis(300);
+const SOLO: Duration = Duration::from_millis(1000);
+const SOLO_MAX: Duration = Duration::from_secs(2);
+/// Reste à télécharger en dessous duquel rien n'est mesuré (pas de phase seule).
+pub const MESURE_MIN: u64 = 8_000_000;
 
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -60,6 +69,9 @@ pub struct Options {
     /// Tri par type : dossier choisi d'après le nom donné par la sonde, seulement quand aucun
     /// nom n'est encore choisi (jamais à une reprise) ; le dossier retenu est dans `Live.dir`.
     pub tri: Option<Tri>,
+    /// Phase seule de la 1re connexion pour mesurer le gain (voir `SOLO`) ; coupée par le
+    /// comparatif, qui mesure lui-même.
+    pub mesurer: bool,
 }
 
 /// Dossier d'un fichier d'après son nom (voir `Options::tri`).
@@ -83,6 +95,7 @@ impl Default for Options {
             max_request: 0,
             require_ranges: false,
             tri: None,
+            mesurer: true,
         }
     }
 }
@@ -164,6 +177,28 @@ pub struct Live {
     /// Vidéo finie mais passe finale de yt-dlp ratée (sous-titres, miniature, chapitres) :
     /// message brut, affiché comme avertissement.
     pub avis: Option<String>,
+    /// Posée à la fin d'un téléchargement réussi par le moteur (sinon `None`).
+    pub mesure: Option<Mesure>,
+}
+
+/// Gain d'une session sur une seule connexion : durée réelle (sonde comprise) et durée estimée
+/// sur une seule connexion (≥ réelle), en secondes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mesure {
+    pub reel: f64,
+    /// `None` : une limite de débit a joué (rien de comparable). Une connexion seule, ou rien de
+    /// mesurable (petit reste, 1re connexion en échec) : durée réelle (1×, prudent).
+    pub seul: Option<f64>,
+}
+
+impl Mesure {
+    /// Somme de deux sessions (parties d'une vidéo).
+    pub fn plus(self, m: Mesure) -> Mesure {
+        Mesure {
+            reel: self.reel + m.reel,
+            seul: self.seul.zip(m.seul).map(|(a, b)| a + b),
+        }
+    }
 }
 
 impl Live {
@@ -393,6 +428,7 @@ pub fn run(
     opts: &Options,
     ctl: &Arc<Control>,
 ) -> Result<Outcome, String> {
+    let debut = Instant::now();
     let agent = agent();
     // Sonde dans un fil détaché : une pause ou une annulation pendant la connexion (serveur muet)
     // rend la main tout de suite ; le fil finit seul à son délai.
@@ -435,15 +471,29 @@ pub fn run(
         l.file_name = Some(name);
         l.dir = trie.clone();
     }
-    match attempt(&agent, url, &p, &target, opts, ctl, false)? {
-        Step::Fallback if opts.require_ranges => Err(ERR_PLAGES.into()),
+    let (o, solo) = match attempt(&agent, url, &p, &target, opts, ctl, false)? {
+        Step::Fallback if opts.require_ranges => return Err(ERR_PLAGES.into()),
         // Un serveur a répondu 200 à une plage : tout reprendre sur une seule connexion.
         Step::Fallback => match attempt(&agent, url, &p, &target, opts, ctl, true)? {
-            Step::Fallback => Err("server ignores ranges".into()),
-            Step::Done(o) => Ok(o),
+            Step::Fallback => return Err("server ignores ranges".into()),
+            Step::Done(o, s) => (o, s),
         },
-        Step::Done(o) => Ok(o),
+        Step::Done(o, s) => (o, s),
+    };
+    if matches!(o, Outcome::Done(_)) {
+        let reel = debut.elapsed().as_secs_f64();
+        let mut l = ctl.lock();
+        let seul = match (solo.debit, solo.premier) {
+            _ if solo.bride => None,
+            // Avant le 1er octet (sonde, connexion) pareil, puis tout au débit d'une seule.
+            (Some(d), Some(t)) if solo.n > 1 && d > 0.0 => {
+                Some(reel.max(t.duration_since(debut).as_secs_f64() + l.received as f64 / d))
+            }
+            _ => Some(reel),
+        };
+        l.mesure = Some(Mesure { reel, seul });
     }
+    Ok(o)
 }
 
 /// Réponse HTML à un lien qui ne finit pas par .htm(l) : une page (vidéo, partage…), pas un
@@ -466,8 +516,18 @@ fn est_html(c: Option<&str>) -> bool {
 }
 
 enum Step {
-    Done(Outcome),
+    Done(Outcome, Solo),
     Fallback,
+}
+
+/// Phase seule d'une tentative : connexions, débit de la 1re connexion seule (octets/s),
+/// instant de son 1er octet, limite de débit vue en route.
+#[derive(Default)]
+struct Solo {
+    n: usize,
+    debit: Option<f64>,
+    premier: Option<Instant>,
+    bride: bool,
 }
 
 /// Données partagées par les connexions d'une tentative (fils détachés : une connexion bloquée
@@ -488,6 +548,8 @@ struct Shared {
     error: Mutex<Option<String>>,
     /// Connexions encore en vie.
     actifs: AtomicUsize,
+    /// Les connexions autres que la 1re peuvent partir (fin de la phase seule).
+    ouvert: AtomicBool,
 }
 
 impl Shared {
@@ -583,6 +645,12 @@ fn attempt(
     } else {
         1
     };
+    let bride = |ctl: &Control| ctl.limites.iter().any(|s| s.debit() > 0);
+    let mut solo = Solo {
+        n,
+        bride: bride(ctl),
+        ..Default::default()
+    };
     let segments = segments.unwrap_or_else(|| match (ranged, p.size) {
         (true, Some(size)) => split(size, n, opts.min_chunk),
         _ => vec![Segment {
@@ -615,7 +683,16 @@ fn attempt(
         fallback: AtomicBool::new(false),
         error: Mutex::new(None),
         actifs: AtomicUsize::new(n),
+        ouvert: AtomicBool::new(true),
     });
+    // Phase seule seulement si elle peut mesurer quelque chose (plusieurs connexions, assez à
+    // télécharger, pas de limite de débit).
+    let reste: u64 = ctl.lock().segments.iter().map(Segment::remaining).sum();
+    if opts.mesurer && n > 1 && reste >= MESURE_MIN && !solo.bride {
+        sh.ouvert.store(false, Ordering::Relaxed);
+    }
+    let ouverture = Instant::now();
+    let mut fenetre: Option<(Instant, u64)> = None;
     let fils: Vec<_> = (0..n)
         .map(|w| {
             let sh = sh.clone();
@@ -640,6 +717,34 @@ fn attempt(
             save(&sh, &side);
             dernier = Instant::now();
         }
+        solo.bride |= bride(ctl);
+        if !sh.ouvert.load(Ordering::Relaxed) {
+            let (octets, finie) = {
+                let l = ctl.lock();
+                let w = &l.workers[0];
+                (w.bytes, w.dropped || w.attente || fils[0].is_finished())
+            };
+            let maintenant = Instant::now();
+            if octets > 0 && solo.premier.is_none() {
+                solo.premier = Some(maintenant);
+            }
+            let seule = solo.premier.map(|t| maintenant - t);
+            if fenetre.is_none() && seule.is_some_and(|d| d >= SOLO_DEBUT) {
+                fenetre = Some((maintenant, octets));
+            }
+            let fin = seule.is_some_and(|d| d >= SOLO);
+            if let (true, Some((t, b))) = (fin, fenetre) {
+                solo.debit = Some((octets - b) as f64 / (maintenant - t).as_secs_f64());
+            }
+            // Fin de la mesure, 1re connexion en échec ou finie, muette, limite apparue.
+            if fin
+                || finie
+                || solo.bride
+                || solo.premier.is_none() && ouverture.elapsed() >= SOLO_MAX
+            {
+                sh.ouvert.store(true, Ordering::Relaxed);
+            }
+        }
     }
     if sh.fallback.load(Ordering::Relaxed) && !ctl.stop.load(Ordering::Relaxed) {
         return Ok(Step::Fallback);
@@ -652,7 +757,9 @@ fn attempt(
         let err = sh.error.lock().unwrap_or_else(|e| e.into_inner()).take();
         return match err {
             Some(e) => Err(e),
-            None if ctl.stop.load(Ordering::Relaxed) => Ok(Step::Done(Outcome::Stopped)),
+            None if ctl.stop.load(Ordering::Relaxed) => {
+                Ok(Step::Done(Outcome::Stopped, Solo::default()))
+            }
             None => Err("incomplete download".into()),
         };
     }
@@ -681,7 +788,7 @@ fn attempt(
     if fini != target {
         ctl.lock().file_name = fini.file_name().map(|n| n.to_string_lossy().into_owned());
     }
-    Ok(Step::Done(Outcome::Done(fini)))
+    Ok(Step::Done(Outcome::Done(fini), solo))
 }
 
 /// Découpage initial en `n` morceaux d'au moins `min_chunk` (sauf fichier plus petit).
@@ -756,6 +863,13 @@ const LIMIT_DROP: u32 = 2;
 
 /// Vrai si la connexion s'est retirée elle-même (déjà décomptée de `actifs`).
 fn worker(sh: &Shared, w: usize) -> bool {
+    // Phase seule : les autres connexions attendent la mesure de la 1re.
+    while w > 0 && !sh.ouvert.load(Ordering::Relaxed) {
+        if sh.halted() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let mut echecs = 0u32;
     let mut total = 0u32;
     let mut limites = 0u32;
@@ -1372,6 +1486,7 @@ pub fn measure(
     ));
     let opts = Options {
         connections,
+        mesurer: false,
         ..Default::default()
     };
     let debut = Instant::now();

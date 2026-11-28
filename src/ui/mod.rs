@@ -5,6 +5,7 @@ mod anim;
 mod draw;
 mod fenetres;
 mod guide;
+mod page_stats;
 mod visite;
 
 use crate::apres::{self, Categorie};
@@ -12,6 +13,7 @@ use crate::historique::{self, Filtre, Trace};
 use crate::i18n::t;
 use crate::maj::{self, Maj};
 use crate::serveur::{self, Demande, Statut};
+use crate::stats::{self, Stats};
 use crate::store::{self, Entry, Fin, Kind, Lang, Settings, Status};
 use crate::{plan, torrent, video};
 use dlcore::engine::{self, Control, Live, Options, Outcome, Seau, Segment, WorkerStat};
@@ -85,6 +87,7 @@ const FONDU_S: f64 = 0.6;
 enum Tab {
     Downloads,
     History,
+    Stats,
     Benchmark,
     Settings,
 }
@@ -100,6 +103,8 @@ struct Job {
     last: (f64, u64, Vec<u64>),
     /// Lancement : instant et octets déjà là (durée et vitesse moyenne de l'historique).
     depart: (f64, u64),
+    /// Plus haut débit lissé vu (statistiques).
+    pointe: f64,
 }
 
 impl Job {
@@ -112,6 +117,7 @@ impl Job {
             history: VecDeque::new(),
             last: (0.0, 0, Vec::new()),
             depart: (0.0, 0),
+            pointe: 0.0,
         }
     }
 
@@ -129,6 +135,7 @@ impl Job {
             } else {
                 0.6 * v + 0.4 * self.speed
             };
+            self.pointe = self.pointe.max(self.speed);
             self.speeds = par
                 .iter()
                 .enumerate()
@@ -210,7 +217,10 @@ enum Modale {
         dossier: bool,
     },
     /// Outils vidéo manquants ; `url` : vidéo à ouvrir ensuite (vide depuis les réglages).
-    Outils { url: String, etat: EtatOutils },
+    Outils {
+        url: String,
+        etat: EtatOutils,
+    },
     /// Fichiers d'un torrent (lien magnet résolu par les pairs dans un fil).
     Torrent {
         source: String,
@@ -223,9 +233,15 @@ enum Modale {
     /// Le lien mène à une page web, pas à un fichier : l'ouvrir dans le navigateur.
     Page(String),
     /// Annuler un téléchargement : effacer aussi le fichier partiel ? (oui par défaut)
-    Annuler { id: u64, supprimer: bool },
+    Annuler {
+        id: u64,
+        supprimer: bool,
+    },
     /// Lien expiré : nouveau lien pour le même fichier.
-    NouveauLien { id: u64, lien: String },
+    NouveauLien {
+        id: u64,
+        lien: String,
+    },
     /// Installation guidée de l'extension.
     Guide(guide::Guide),
     /// Une extension demande l'appairage : « Autoriser ? ».
@@ -238,11 +254,18 @@ enum Modale {
     Lot(Vec<Demande>),
     /// « Vider l'historique ? » (les fichiers restent).
     ViderHistorique,
+    RemettreStats,
     /// Archive déjà extraite (dossier encore là) : l'ouvrir, ou extraire à nouveau.
-    DejaExtrait { id: u64, dossier: String },
+    DejaExtrait {
+        id: u64,
+        dossier: String,
+    },
     /// Tout est fini : veille ou arrêt du PC dans 60 s (depuis `depuis`, horloge de l'appli),
     /// sauf « Annuler ».
-    FinCompte { eteindre: bool, depuis: f64 },
+    FinCompte {
+        eteindre: bool,
+        depuis: f64,
+    },
 }
 
 /// Au-delà, les liens d'une page demandent une confirmation (une seule fenêtre).
@@ -373,6 +396,9 @@ pub struct App {
     hist_filtre: Filtre,
     hist_cat: Option<Categorie>,
     hist_recentes: bool,
+    /// Statistiques cumulées (stats.json, écrit par `persist` quand `stats_sale`).
+    stats: Stats,
+    stats_sale: bool,
     /// Visite guidée (premier lancement, ou Réglages → « Revoir la visite guidée »).
     visite: Option<visite::Visite>,
     /// Réglages ouverts depuis la visite : défiler jusqu'à la planification.
@@ -462,6 +488,8 @@ impl App {
             hist_filtre: Filtre::Tous,
             hist_cat: None,
             hist_recentes: true,
+            stats: Stats::default(),
+            stats_sale: false,
             visite: None,
             vers_plan: false,
         };
@@ -489,6 +517,12 @@ impl App {
             store::au_lancement(e);
         }
         app.historique = historique::charger(&store::data_dir());
+        // Premier lancement avec les statistiques (ou stats.json illisible) : amorcées depuis
+        // l'historique.
+        app.stats = stats::charger(&store::data_dir()).unwrap_or_else(|| {
+            app.stats_sale = true;
+            stats::amorcer(&app.historique, decalage_local())
+        });
         // Ids jamais repris : une trace de l'historique garde le sien.
         app.next_id = app
             .entries
@@ -1199,15 +1233,32 @@ impl App {
             };
             // Fini ou échoué : dans l'historique (la pause n'y va pas).
             if matches!(e.status, Status::Done | Status::Failed(_)) {
+                let duree = (now - j.depart.0).max(0.0);
                 historique::noter(
                     &mut self.historique,
                     e,
                     secondes(),
-                    (now - j.depart.0).max(0.0) as u64,
+                    duree as u64,
                     e.done.saturating_sub(j.depart.1),
                     chemin,
                 );
                 self.hist_sale = true;
+                // Statistiques, au même moment (gain : seulement ce que le moteur a mesuré).
+                let lv = j.ctl.snapshot();
+                stats::noter(
+                    &mut self.stats,
+                    &stats::Fin {
+                        ok: e.status == Status::Done,
+                        categorie: historique::categorie(e),
+                        taille: stats::taille(e),
+                        jour: stats::jour(secondes(), decalage_local()),
+                        vitesse: j.pointe as u64,
+                        connexions: (!matches!(e.kind, Kind::Torrent { .. }))
+                            .then_some(lv.workers.len()),
+                        gain: stats::gain_retenu(&e.kind, lv.mesure, duree, lv.received),
+                    },
+                );
+                self.stats_sale = true;
             }
         }
         // Annulés : effacer les partiels une fois leur fil fini (il sauve encore l'état en partant).
@@ -1443,6 +1494,9 @@ impl App {
             if std::mem::take(&mut self.hist_sale) {
                 historique::sauver(&store::data_dir(), &self.historique);
             }
+            if std::mem::take(&mut self.stats_sale) {
+                stats::sauver(&store::data_dir(), &self.stats);
+            }
             self.last_save = now;
         }
     }
@@ -1595,6 +1649,12 @@ impl App {
                 Icone::Horloge,
                 "History",
                 gel_de(rgb(0x4f, 0xa8, 0xb8)),
+            ),
+            (
+                Tab::Stats,
+                Icone::Graphe,
+                "Stats",
+                gel_de(rgb(0x3f, 0xb0, 0x8a)),
             ),
             (Tab::Benchmark, Icone::Comparatif, "Benchmark", GEL_BLEU),
             (
@@ -1923,13 +1983,7 @@ impl App {
             });
             return;
         }
-        // Heure locale = UTC + décalage d'aujourd'hui ; raccourci : une date d'avant un
-        // changement d'heure est décalée d'une heure, à revoir si ça gêne.
-        let maintenant = secondes();
-        let decalage =
-            (i64::from(crate::systeme::minute_locale()) - (maintenant / 60 % 1440) as i64 + 720)
-                .rem_euclid(1440)
-                - 720;
+        let decalage = decalage_local();
         let mut action = None;
         // Défilement propre à la page (sinon partagé avec la liste et les réglages).
         egui::ScrollArea::vertical()
@@ -4059,7 +4113,7 @@ impl App {
         let f = *frame;
         let dir = dir.clone();
         // Assez d'images entre le changement de vue et la capture pour finir les animations.
-        let vues: [(Tab, Lang, &str); 64] = [
+        let vues: [(Tab, Lang, &str); 75] = [
             (Tab::Downloads, Lang::En, "downloads"),
             (Tab::Benchmark, Lang::En, "benchmark"),
             (Tab::Settings, Lang::En, "settings"),
@@ -4124,6 +4178,17 @@ impl App {
             (Tab::Downloads, Lang::Fr, "lotJ_connections_fr"),
             (Tab::Settings, Lang::Fr, "lotJ_bubble_settings_fr"),
             (Tab::History, Lang::Fr, "lotJ_history_fr"),
+            (Tab::Stats, Lang::Fr, "lotK_stats_fr"),
+            (Tab::Stats, Lang::En, "lotK_stats_en"),
+            (Tab::Stats, Lang::Fr, "lotK_stats_long_fr"),
+            (Tab::Stats, Lang::En, "lotK_stats_long_en"),
+            (Tab::Stats, Lang::Fr, "lotK_stats_900x600_fr"),
+            (Tab::Stats, Lang::Fr, "lotK_stats_900x600_bas_fr"),
+            (Tab::Stats, Lang::En, "lotK_stats_900x600_en"),
+            (Tab::Stats, Lang::Fr, "lotK_empty_fr"),
+            (Tab::Stats, Lang::Fr, "lotK_not_measured_fr"),
+            (Tab::Stats, Lang::Fr, "lotK_reset_fr"),
+            (Tab::Stats, Lang::En, "lotK_reset_en"),
         ];
         for (i, (tab, lang, nom)) in vues.into_iter().enumerate() {
             let k = 30 * (i as u32 + 1);
@@ -4136,6 +4201,14 @@ impl App {
                 }
                 if nom == "lotJ_settings_fr" {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1180.0, 760.0)));
+                }
+                if nom.starts_with("lotK") {
+                    let taille = match nom {
+                        n if n.contains("900x600") => vec2(900.0, 600.0),
+                        n if n.contains("long") => vec2(1180.0, 1180.0),
+                        _ => vec2(1180.0, 760.0),
+                    };
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(taille));
                 }
             }
             if f == k {
@@ -4152,6 +4225,12 @@ impl App {
     fn demo_vue(&mut self, nom: &str) {
         self.modale = None;
         self.defile = None;
+        self.stats = match nom {
+            "lotK_empty_fr" => Stats::default(),
+            // Amorcées depuis l'historique : rien de mesuré.
+            "lotK_not_measured_fr" => stats::amorcer(&self.historique, 60),
+            _ => demo_stats(),
+        };
         self.settings.extension_asked =
             !matches!(nom, "extension_bubble_fr" | "lotJ_bubble_settings_fr");
         self.maj.mettre(maj::Etat::Rien);
@@ -4187,6 +4266,12 @@ impl App {
                 signature: f("fluxdl.exe.sig", 129),
             })),
             "settings_extension_fr" => self.defile = Some(300.0),
+            "lotK_stats_900x600_bas_fr" => self.defile = Some(560.0),
+            "lotK_reset_fr" | "lotK_reset_en" => {
+                self.defile = Some(0.0);
+                self.modale = Some(Modale::RemettreStats);
+            }
+            n if n.starts_with("lotK") => self.defile = Some(0.0),
             "video_formats_fr" => {
                 // ffmpeg présent : le passage « de … à … » est saisissable.
                 self.outils.ffmpeg = Some(PathBuf::from("ffmpeg"));
@@ -5148,6 +5233,7 @@ impl eframe::App for App {
                     match self.tab {
                         Tab::Downloads => self.downloads(ui),
                         Tab::History => self.page_historique(ui),
+                        Tab::Stats => self.page_stats(ui),
                         Tab::Benchmark => self.benchmark(ui),
                         Tab::Settings => self.settings_tab(ui),
                     }
@@ -5202,6 +5288,9 @@ impl eframe::App for App {
         store::save(SETTINGS, &self.settings);
         if self.hist_sale {
             historique::sauver(&store::data_dir(), &self.historique);
+        }
+        if self.stats_sale {
+            stats::sauver(&store::data_dir(), &self.stats);
         }
         if let Some(exe) = &self.relance {
             maj::relancer(exe);
@@ -5301,6 +5390,14 @@ fn secondes() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Minutes à ajouter à l'heure UTC pour l'heure locale (décalage d'aujourd'hui) ; raccourci :
+/// une date d'avant un changement d'heure est décalée d'une heure, à revoir si ça gêne.
+fn decalage_local() -> i64 {
+    (i64::from(crate::systeme::minute_locale()) - (secondes() / 60 % 1440) as i64 + 720)
+        .rem_euclid(1440)
+        - 720
 }
 
 use crate::systeme::{ouvrir_dossier as open_folder, ouvrir_url};
@@ -5414,6 +5511,63 @@ fn reglage(ui: &mut Ui, titre: &str, aide: &str, controle: impl FnOnce(&mut Ui))
 }
 
 /// Sous-titres des captures de la fenêtre des formats.
+/// Statistiques plausibles pour les captures : un mois d'usage, gain mesuré sur 37 fichiers.
+fn demo_stats() -> Stats {
+    let mo = 1_000_000u64;
+    let aujourdhui = stats::jour(secondes(), decalage_local());
+    let mut s = Stats {
+        reussis: 412,
+        echecs: 9,
+        mesures: 37,
+        reel: 5_410.0,
+        seul: 70_100.0,
+        vitesse_max: 94 * mo,
+        plus_gros: 48_300 * mo,
+        connexions: 3_150,
+        avec_connexions: 398,
+        ..Default::default()
+    };
+    for i in 0..stats::JOURS {
+        // Activité irrégulière : jours creux, gros jours de temps en temps.
+        let z = (i as u64 + 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let x = (z ^ (z >> 29)).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 57;
+        let octets = match x {
+            0..=30 => 0,
+            31..=110 => (x - 20) * 47 * mo,
+            _ => (x - 100) * 520 * mo,
+        };
+        if octets > 0 {
+            s.jours.insert(
+                aujourdhui - i,
+                stats::Compte {
+                    octets,
+                    fichiers: 1 + x % 9,
+                },
+            );
+        }
+    }
+    s.octets = s.jours.values().map(|c| c.octets).sum();
+    for (c, part, n) in [
+        (Categorie::Videos, 0.46, 121),
+        (Categorie::ImagesDisque, 0.21, 14),
+        (Categorie::Archives, 0.14, 63),
+        (Categorie::Programmes, 0.08, 38),
+        (Categorie::Musique, 0.05, 96),
+        (Categorie::Documents, 0.03, 52),
+        (Categorie::Images, 0.02, 24),
+        (Categorie::Autres, 0.01, 4),
+    ] {
+        s.categories.insert(
+            c,
+            stats::Compte {
+                octets: (s.octets as f64 * part) as u64,
+                fichiers: n,
+            },
+        );
+    }
+    s
+}
+
 fn demo_sous_titres() -> Vec<video::SousTitre> {
     [
         ("en", "English", false),

@@ -671,6 +671,8 @@ pub enum Icone {
     Empreinte,
     /// Pellicule (« Essayer comme vidéo », à ne pas confondre avec Reprendre).
     Film,
+    /// Courbe qui monte sur deux axes (Stats).
+    Graphe,
 }
 
 fn trait_(p: &egui::Painter, pts: &[Pos2], s: Stroke) {
@@ -835,6 +837,12 @@ pub fn icone(p: &egui::Painter, r: Rect, i: Icone, c: Color32) {
                     );
                 }
             }
+        }
+        Icone::Graphe => {
+            trait_(p, &[q(2.5, 2.5), q(2.5, 13.5), q(13.5, 13.5)], s);
+            let pts = [q(5.0, 10.5), q(8.0, 7.0), q(10.0, 9.0), q(13.5, 4.0)];
+            trait_(p, &pts, s);
+            p.circle_filled(pts[3], 1.6 * k, c);
         }
     }
 }

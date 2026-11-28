@@ -15,6 +15,7 @@ mod motw;
 mod plan;
 mod presse;
 mod serveur;
+mod stats;
 mod store;
 mod systeme;
 mod torrent;

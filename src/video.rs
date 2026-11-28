@@ -1326,6 +1326,11 @@ fn par_le_moteur(
     let mut tailles: Vec<_> = d.parties.iter().map(Partie::taille).collect();
     let mut faits = vec![PathBuf::new(); n];
     let mut avant = 0;
+    // Gain des parties téléchargées pendant cette session (statistiques).
+    let mut mesure = engine::Mesure {
+        seul: Some(0.0),
+        ..Default::default()
+    };
     jauge(ctl, &nom, &tailles, n - 1, &Live::default(), 0);
     for (i, p) in d.parties.iter().enumerate().rev() {
         let cible = dir.join(nom_partie(d, i));
@@ -1389,10 +1394,15 @@ fn par_le_moteur(
             Outcome::Done(f) => faits[i] = f,
             Outcome::Stopped => return Ok(Outcome::Stopped),
         }
+        if let Some(m) = partie.snapshot().mesure {
+            mesure = mesure.plus(m);
+        }
     }
     if n == 1 {
         let f = faits.remove(0);
-        ctl.lock().file_name = f.file_name().map(|n| n.to_string_lossy().into_owned());
+        let mut l = ctl.lock();
+        l.file_name = f.file_name().map(|n| n.to_string_lossy().into_owned());
+        l.mesure = Some(mesure);
         return Ok(Outcome::Done(f));
     }
     let sortie = fusion(d);
@@ -1431,7 +1441,9 @@ fn par_le_moteur(
     for f in &faits {
         let _ = std::fs::remove_file(f);
     }
-    ctl.lock().file_name = fini.file_name().map(|n| n.to_string_lossy().into_owned());
+    let mut l = ctl.lock();
+    l.file_name = fini.file_name().map(|n| n.to_string_lossy().into_owned());
+    l.mesure = Some(mesure);
     Ok(Outcome::Done(fini))
 }
 

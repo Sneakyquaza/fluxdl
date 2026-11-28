@@ -382,6 +382,34 @@ impl App {
                 }
                 return false;
             }
+            Modale::RemettreStats => {
+                titre_modale(ui, Icone::Graphe, t(l, "Reset the stats?"));
+                paragraphe(
+                    ui,
+                    t(
+                        l,
+                        "Totals, daily chart, types and time saved go back to zero. The history and the downloaded files are kept.",
+                    ),
+                );
+                match boutons_avec(
+                    ui,
+                    t(l, "Cancel"),
+                    t(l, "Reset the stats"),
+                    true,
+                    Icone::Fermer,
+                    gel_de(DANGER),
+                ) {
+                    Some(true) => {
+                        self.stats = crate::stats::Stats::default();
+                        self.stats_sale = true;
+                        self.last_save = f64::NEG_INFINITY;
+                        return true;
+                    }
+                    Some(false) => return true,
+                    None => self.modale = Some(Modale::RemettreStats),
+                }
+                return false;
+            }
             Modale::DejaExtrait { id, dossier } => {
                 titre_modale(ui, Icone::Dossier, t(l, "Already extracted"));
                 paragraphe(

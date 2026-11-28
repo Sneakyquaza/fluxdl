@@ -897,6 +897,41 @@ const FR: &[(&str, &str)] = &[
     ("Guided tour paused", "Visite guidée en pause"),
     ("The cards shown at first launch: what fluxdl does, and setting it up.", "Les cartes du premier lancement : ce que fait fluxdl, et sa mise en place."),
     ("Replay the tour", "Revoir la visite guidée"),
+    ("Stats", "Stats"),
+    ("Reset the stats", "Remettre les stats à zéro"),
+    ("Reset the stats?", "Remettre les stats à zéro ?"),
+    (
+        "Totals, daily chart, types and time saved go back to zero. The history and the downloaded files are kept.",
+        "Totaux, graphe des jours, types et temps gagné repartent de zéro. L'historique et les fichiers téléchargés sont gardés.",
+    ),
+    ("No stats yet: download a file", "Pas encore de stats : télécharge un fichier"),
+    (
+        "Totals, the chart of the last 30 days and the time saved appear here.",
+        "Les totaux, le graphe des 30 derniers jours et le temps gagné apparaîtront ici.",
+    ),
+    ("Downloaded", "Téléchargé"),
+    ("Succeeded", "Réussis"),
+    ("Failures", "Échecs"),
+    ("Best speed", "Meilleure vitesse"),
+    ("Largest file", "Plus gros fichier"),
+    ("Average connections", "Connexions en moyenne"),
+    ("faster than a single connection", "plus vite qu'avec une seule connexion"),
+    ("of waiting saved", "d'attente en moins"),
+    ("measured on", "mesuré sur"),
+    ("downloads", "téléchargements"),
+    ("Gain not measured yet", "Gain pas encore mesuré"),
+    (
+        "It is measured on the next files of 8 MB or more downloaded over several connections (not torrents, not with a speed limit).",
+        "Il se mesure sur les prochains fichiers de 8 Mo ou plus téléchargés en plusieurs connexions (pas les torrents, ni avec une limite de vitesse).",
+    ),
+    ("estimate", "estimation"),
+    (
+        "Estimate. For each file downloaded over HTTP (and each video that fluxdl downloads itself), the first connection works alone for one second while its speed is measured, then the others join. Time on a single connection = time before the first byte + size ÷ that speed. Gain = total estimated time ÷ total real time of the measured downloads; time saved = the difference. Not counted: torrents, videos downloaded by yt-dlp alone, downloads with a speed limit, files under 8 MB or done in under 2 s, downloads from before this version. A server that is slow at the start makes the gain look higher, a connection already at the line's full speed makes it look lower.",
+        "Estimation. Pour chaque fichier téléchargé en HTTP (et chaque vidéo que fluxdl télécharge lui-même), la première connexion travaille seule pendant une seconde, le temps de mesurer sa vitesse, puis les autres la rejoignent. Durée sur une seule connexion = temps avant le premier octet + taille ÷ cette vitesse. Gain = total des durées estimées ÷ total des durées réelles des téléchargements mesurés ; temps gagné = la différence. Non comptés : torrents, vidéos téléchargées par yt-dlp seul, téléchargements avec une limite de vitesse, fichiers de moins de 8 Mo ou finis en moins de 2 s, téléchargements d'avant cette version. Un serveur lent au démarrage fait paraître le gain plus grand, une connexion déjà à la vitesse maximale de la ligne le fait paraître plus petit.",
+    ),
+    ("Last 30 days", "30 derniers jours"),
+    ("Today", "Aujourd'hui"),
+    ("By type", "Par type"),
 ];
 
 pub fn t(lang: Lang, en: &'static str) -> &'static str {

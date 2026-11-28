@@ -31,14 +31,8 @@ impl Trace {
         self.entree.name.as_deref().unwrap_or(&self.entree.url)
     }
 
-    /// Catégorie du tri par type (lot E) : vidéo → Vidéos (son seul → Musique), sinon d'après
-    /// le nom.
     pub fn categorie(&self) -> Categorie {
-        match &self.entree.kind {
-            Kind::Video { quality, .. } if quality.audio() => Categorie::Musique,
-            Kind::Video { .. } => Categorie::Videos,
-            _ => apres::categorie(self.nom()),
-        }
+        categorie(&self.entree)
     }
 
     /// Fichier écrit : chemin noté à la fin, sinon dossier + nom d'un fichier fini (entrée d'avant
@@ -55,6 +49,16 @@ impl Trace {
     /// Vitesse moyenne du dernier passage (octets/s), si mesurable.
     pub fn vitesse(&self) -> Option<u64> {
         (self.duree > 0 && self.recus > 0).then(|| self.recus / self.duree)
+    }
+}
+
+/// Catégorie du tri par type (lot E) : vidéo → Vidéos (son seul → Musique), sinon d'après le
+/// nom.
+pub fn categorie(e: &Entry) -> Categorie {
+    match &e.kind {
+        Kind::Video { quality, .. } if quality.audio() => Categorie::Musique,
+        Kind::Video { .. } => Categorie::Videos,
+        _ => apres::categorie(e.name.as_deref().unwrap_or(&e.url)),
     }
 }
 
