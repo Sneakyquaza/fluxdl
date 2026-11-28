@@ -56,6 +56,9 @@ A free, open-source multi-connection download manager (Windows + Linux, single e
   files (asked on the first torrent, toggle in Settings, current user only).
 - **Browser extension** (below).
 
+### New in 0.2.15
+- **Fix:** the speed graph of a download freezes when it finishes, pauses or fails (it kept scrolling to the right with zeros).
+
 ### New in 0.2.14
 - **Removing a finished download asks first:** "Remove from list" (the file stays), "Delete the file too" (to the Recycle Bin: the file, a video's .srt subtitles, a torrent's file or folder; never anything outside the download's folder; an extracted folder is kept) or Cancel, with "Don't ask again". The choice can be changed in Settings → Downloads (Ask / Keep / Delete).
 - **Windows search:** fluxdl adds itself to the Start menu (press the Windows key and type "fluxdl"); the shortcut follows the exe if you move it. Settings → Interface: "Show fluxdl in the Start menu" (on by default) and a "Desktop shortcut" button.

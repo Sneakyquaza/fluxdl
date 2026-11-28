@@ -1162,7 +1162,14 @@ impl App {
                 s.regler(mo_s(e.speed_limit_mb));
             }
             let l = j.ctl.snapshot();
-            j.sample(now, &l);
+            // Courbe figée hors téléchargement (fini, en pause, en échec) : plus de zéros ajoutés.
+            if e.status == Status::Running {
+                j.sample(now, &l);
+            } else {
+                j.speed = 0.0;
+                j.speeds.clear();
+                j.last.0 = 0.0;
+            }
             if l.file_name.is_some() {
                 e.name = l.file_name.clone();
             }
