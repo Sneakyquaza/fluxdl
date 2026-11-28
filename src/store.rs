@@ -69,6 +69,22 @@ pub struct Settings {
     /// Visite guidée terminée ou passée (absent d'un ancien réglage = pas vue : montrée une
     /// fois aussi après la mise à jour).
     pub tour_seen: bool,
+    /// Croix d'un téléchargement terminé : demander, retirer seulement, ou supprimer aussi le
+    /// fichier (corbeille).
+    pub remove_done: Retrait,
+    /// Windows : raccourci dans le menu Démarrer (recherche Windows), recréé au lancement.
+    pub start_menu: bool,
+}
+
+/// Retirer un téléchargement terminé de la liste : et son fichier ?
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum Retrait {
+    #[default]
+    Demander,
+    /// Le fichier reste.
+    Garder,
+    /// Le fichier part à la corbeille.
+    Supprimer,
 }
 
 /// Action quand tous les téléchargements sont finis.
@@ -115,6 +131,8 @@ impl Default for Settings {
             extract_delete: false,
             reduce_motion: false,
             tour_seen: false,
+            remove_done: Retrait::Demander,
+            start_menu: true,
         }
     }
 }

@@ -161,6 +161,56 @@ pub fn animations_coupees() -> bool {
     false
 }
 
+/// Envoie des fichiers ou dossiers à la corbeille (Windows : `SHFileOperationW`, annulable
+/// depuis la corbeille ; trop gros pour elle = Windows demande avant de supprimer pour de bon).
+/// Linux : supprimés tout de suite (raccourci : pas de corbeille freedesktop, à faire si l'appli
+/// Linux sert vraiment).
+pub fn corbeille(chemins: &[PathBuf]) -> Result<(), String> {
+    if chemins.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::*;
+        // Liste de chemins séparés par un nul, terminée par deux.
+        let mut de: Vec<u16> = Vec::new();
+        for c in chemins {
+            de.extend(c.as_os_str().encode_wide());
+            de.push(0);
+        }
+        de.push(0);
+        let mut op = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: windows::core::PCWSTR(de.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO
+                | FOF_NOCONFIRMATION
+                | FOF_SILENT
+                | FOF_NOERRORUI
+                | FOF_WANTNUKEWARNING)
+                .0 as u16,
+            ..Default::default()
+        };
+        let r = unsafe { SHFileOperationW(&mut op) };
+        if r != 0 || op.fAnyOperationsAborted.as_bool() {
+            return Err(format!("SHFileOperation: {r:#x}"));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        for c in chemins {
+            let r = if c.is_dir() {
+                std::fs::remove_dir_all(c)
+            } else {
+                std::fs::remove_file(c)
+            };
+            r.map_err(|e| format!("{}: {e}", c.display()))?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

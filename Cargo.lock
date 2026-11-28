@@ -1187,6 +1187,7 @@ dependencies = [
  "sevenz-rust2",
  "tokio",
  "ureq",
+ "windows",
  "zip",
 ]
 

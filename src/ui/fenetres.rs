@@ -354,6 +354,78 @@ impl App {
                 }
                 return false;
             }
+            Modale::Retirer { id, mut ne_plus } => {
+                let Some(e) = self.entries.iter().find(|e| e.id == id) else {
+                    return true;
+                };
+                let nom = e.name.clone().unwrap_or_else(|| e.url.clone());
+                let extrait = self.deja_extrait(id).is_some();
+                titre_modale(ui, Icone::Fermer, t(l, "Remove this download?"));
+                paragraphe(
+                    ui,
+                    t(
+                        l,
+                        "Remove it from the list only (the file stays), or also move the file to the Recycle Bin.",
+                    ),
+                );
+                if extrait {
+                    paragraphe(ui, t(l, "The extracted folder is kept."));
+                }
+                ui.add_space(4.0);
+                let g = ligne(ui, &nom, regulier(12.0), TEXTE3, LARGEUR);
+                let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+                ui.painter().galley(r.min, g, TEXTE3);
+                ui.add_space(8.0);
+                coche(
+                    ui,
+                    &mut ne_plus,
+                    t(l, "Don't ask again"),
+                    t(l, "Changeable in Settings"),
+                );
+                // Retirer (défaut, Entrée) · Supprimer aussi le fichier (rouge) · Annuler (Échap).
+                ui.add_space(16.0);
+                let (r, _) = ui.allocate_exact_size(vec2(LARGEUR, 38.0), Sense::hover());
+                let peintre = ui.painter().clone();
+                let largeur = |s: &str, marge: f32| {
+                    peintre.layout_no_wrap(s.into(), demi(13.5), TEXTE).size().x + marge
+                };
+                let retirer = t(l, "Remove from list");
+                let w = largeur(retirer, 44.0);
+                let b = Rect::from_min_size(pos2(r.right() - w, r.top()), vec2(w, 38.0));
+                let entree = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let mut choix = None;
+                if a_la_place(ui, b, |ui| {
+                    bouton_gel_ouvert(ui, retirer, None, b.size(), GEL_BLEU, true)
+                })
+                .clicked()
+                    || entree
+                {
+                    choix = Some(false);
+                }
+                let suppr = t(l, "Delete the file too");
+                let w = largeur(suppr, 44.0);
+                let b = Rect::from_min_size(pos2(b.left() - 10.0 - w, r.top()), vec2(w, 38.0));
+                if a_la_place(ui, b, |ui| {
+                    bouton_gel_ouvert(ui, suppr, None, b.size(), gel_de(DANGER), false)
+                })
+                .clicked()
+                {
+                    choix = Some(true);
+                }
+                let annuler = t(l, "Cancel");
+                let w = largeur(annuler, 44.0);
+                let b = Rect::from_min_size(pos2(b.left() - 10.0 - w, r.top()), vec2(w, 38.0));
+                if a_la_place(ui, b, |ui| bouton_secondaire(ui, annuler, None, b.size())).clicked()
+                {
+                    return true;
+                }
+                if let Some(supprimer) = choix {
+                    self.retrait_choisi(id, supprimer, ne_plus);
+                    return true;
+                }
+                self.modale = Some(Modale::Retirer { id, ne_plus });
+                return false;
+            }
             Modale::ViderHistorique => {
                 titre_modale(ui, Icone::Horloge, t(l, "Clear history?"));
                 paragraphe(

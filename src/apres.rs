@@ -369,10 +369,97 @@ pub fn meme_empreinte(collee: &str, calculee: &str) -> bool {
     c.eq_ignore_ascii_case(calculee)
 }
 
+/// Ce qui part avec un téléchargement terminé retiré de la liste : `chemin` (fichier, ou dossier
+/// si `dossier_permis` : torrent) et, si `srt`, les sous-titres « <nom>.*.srt » écrits à côté.
+/// Seulement ce qui est directement dans `dir` une fois les chemins rendus canoniques (ni `..`
+/// ni lien qui mène ailleurs, jamais `dir` lui-même) ; absent = rien.
+pub fn a_supprimer(dir: &Path, chemin: &Path, dossier_permis: bool, srt: bool) -> Vec<PathBuf> {
+    let Ok(d) = fs::canonicalize(dir) else {
+        return Vec::new();
+    };
+    let dedans = |p: &Path| {
+        let c = fs::canonicalize(p).ok()?;
+        (c.parent() == Some(d.as_path())).then_some(c)
+    };
+    let Some(c) = dedans(chemin) else {
+        return Vec::new();
+    };
+    let mut v = Vec::new();
+    if c.is_file() {
+        if srt {
+            let base = c
+                .file_stem()
+                .map(|b| format!("{}.", b.to_string_lossy()))
+                .unwrap_or_default();
+            for f in fs::read_dir(&d).into_iter().flatten().flatten() {
+                let n = f.file_name().to_string_lossy().into_owned();
+                if n.starts_with(&base) && n.to_ascii_lowercase().ends_with(".srt") {
+                    v.extend(dedans(&f.path()).filter(|p| p.is_file()));
+                }
+            }
+        }
+    } else if !(dossier_permis && c.is_dir()) {
+        return Vec::new();
+    }
+    v.insert(0, c);
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// Lot L : suppression bornée au dossier de l'entrée, fichier absent = rien, sous-titres
+    /// de la vidéo seulement, dossier seulement pour un torrent.
+    #[test]
+    fn suppression_bornee_au_dossier() {
+        let d = dossier("suppr");
+        let dl = d.join("dl");
+        fs::create_dir_all(dl.join("Torrent")).unwrap();
+        for n in [
+            "film.mkv",
+            "film.fr.srt",
+            "film.en.srt",
+            "filmX.srt",
+            "autre.srt",
+        ] {
+            fs::write(dl.join(n), b"x").unwrap();
+        }
+        fs::write(d.join("dehors.bin"), b"x").unwrap();
+        let c = |p: &Path| fs::canonicalize(p).unwrap();
+        let mut v = a_supprimer(&dl, &dl.join("film.mkv"), false, true);
+        v.sort();
+        let mut attendu = vec![
+            c(&dl.join("film.en.srt")),
+            c(&dl.join("film.fr.srt")),
+            c(&dl.join("film.mkv")),
+        ];
+        attendu.sort();
+        assert_eq!(v, attendu);
+        assert_eq!(
+            a_supprimer(&dl, &dl.join("film.mkv"), false, false),
+            [c(&dl.join("film.mkv"))]
+        );
+        // Absent, hors du dossier, le dossier lui-même, un dossier hors torrent : rien.
+        assert!(a_supprimer(&dl, &dl.join("absent.zip"), false, false).is_empty());
+        assert!(a_supprimer(&dl, &dl.join("../dehors.bin"), true, false).is_empty());
+        assert!(a_supprimer(&dl, &d.join("dehors.bin"), true, false).is_empty());
+        assert!(a_supprimer(&dl, &dl, true, false).is_empty());
+        assert!(a_supprimer(&dl, &dl.join("."), true, false).is_empty());
+        assert!(a_supprimer(&dl, &dl.join("Torrent"), false, false).is_empty());
+        assert_eq!(
+            a_supprimer(&dl, &dl.join("Torrent"), true, false),
+            [c(&dl.join("Torrent"))]
+        );
+        // Lien posé dans le dossier qui mène dehors : refusé.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.join("dehors.bin"), dl.join("lien.bin")).unwrap();
+            assert!(a_supprimer(&dl, &dl.join("lien.bin"), true, false).is_empty());
+        }
+        let _ = fs::remove_dir_all(&d);
+    }
 
     fn dossier(nom: &str) -> PathBuf {
         let d =

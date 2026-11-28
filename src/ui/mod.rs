@@ -14,7 +14,7 @@ use crate::i18n::t;
 use crate::maj::{self, Maj};
 use crate::serveur::{self, Demande, Statut};
 use crate::stats::{self, Stats};
-use crate::store::{self, Entry, Fin, Kind, Lang, Settings, Status};
+use crate::store::{self, Entry, Fin, Kind, Lang, Retrait, Settings, Status};
 use crate::{plan, torrent, video};
 use dlcore::engine::{self, Control, Live, Options, Outcome, Seau, Segment, WorkerStat};
 use dlcore::APP_NAME;
@@ -255,6 +255,12 @@ enum Modale {
     /// « Vider l'historique ? » (les fichiers restent).
     ViderHistorique,
     RemettreStats,
+    /// Croix d'un téléchargement terminé : retirer seulement, ou supprimer aussi le fichier ;
+    /// `ne_plus` : choix gardé dans les réglages.
+    Retirer {
+        id: u64,
+        ne_plus: bool,
+    },
     /// Archive déjà extraite (dossier encore là) : l'ouvrir, ou extraire à nouveau.
     DejaExtrait {
         id: u64,
@@ -536,6 +542,8 @@ impl App {
         // Cookies laissés par un plantage (instance unique déjà prise).
         crate::cookies::purger(&crate::cookies::dossier());
         crate::extension::mettre_a_jour(&crate::extension::dossier());
+        // Windows : trouvable par la recherche (raccourci du menu Démarrer vers cet exe).
+        crate::raccourci::menu_demarrer(app.settings.start_menu);
         app.outils = video::trouver();
         // yt-dlp suit les changements des sites : notre copie se met à jour chaque semaine.
         let maintenant = secondes();
@@ -2634,14 +2642,28 @@ impl App {
                     (Icone::Dossier, "Open folder", Act::Folder),
                     (Icone::Fermer, "Cancel", Act::Cancel),
                 ],
-                Status::Done => &[
-                    (Icone::Dossier, "Open folder", Act::Folder),
-                    (
-                        Icone::Fermer,
-                        "Remove from list (the file stays)",
-                        Act::Remove,
-                    ),
-                ],
+                Status::Done => match self.settings.remove_done {
+                    Retrait::Garder => &[
+                        (Icone::Dossier, "Open folder", Act::Folder),
+                        (
+                            Icone::Fermer,
+                            "Remove from list (the file stays)",
+                            Act::Remove,
+                        ),
+                    ],
+                    Retrait::Supprimer => &[
+                        (Icone::Dossier, "Open folder", Act::Folder),
+                        (
+                            Icone::Fermer,
+                            "Remove from list and move the file to the Recycle Bin",
+                            Act::Remove,
+                        ),
+                    ],
+                    Retrait::Demander => &[
+                        (Icone::Dossier, "Open folder", Act::Folder),
+                        (Icone::Fermer, "Remove from list…", Act::Remove),
+                    ],
+                },
                 Status::Canceled => &[
                     (Icone::Dossier, "Open folder", Act::Folder),
                     (Icone::Fermer, "Remove from list", Act::Remove),
@@ -2832,26 +2854,81 @@ impl App {
                 self.jobs.remove(&id);
                 self.ouvrir_video(url);
             }
-            Act::Remove => {
-                // Fini avant l'historique (file d'une version précédente) : noté en partant.
-                let e = &self.entries[i];
-                if matches!(
-                    e.status,
-                    Status::Done | Status::Failed(_) | Status::Canceled
-                ) && !self.historique.iter().any(|t| t.entree.id == id)
-                {
-                    historique::noter(&mut self.historique, e, secondes(), 0, 0, None);
-                    self.hist_sale = true;
+            // Terminé : et le fichier ? (réglage, ou la question).
+            Act::Remove => match self.settings.remove_done {
+                Retrait::Demander if self.entries[i].status == Status::Done => {
+                    if self.modale.is_none() {
+                        self.modale = Some(Modale::Retirer { id, ne_plus: false });
+                    }
                 }
-                delete_parts(&self.entries[i], false);
-                let e = self.entries.remove(i);
-                self.partants.push((i, e, self.now));
-                self.born.remove(&id);
-                self.jobs.remove(&id);
-                if self.selected == Some(id) {
-                    self.selected = None;
+                r => self.retirer(id, r == Retrait::Supprimer),
+            },
+        }
+    }
+
+    /// Réponse à « Retirer ce téléchargement ? » ; `ne_plus` : la réponse devient le réglage.
+    fn retrait_choisi(&mut self, id: u64, supprimer: bool, ne_plus: bool) {
+        if ne_plus {
+            self.settings.remove_done = if supprimer {
+                Retrait::Supprimer
+            } else {
+                Retrait::Garder
+            };
+            self.last_save = f64::NEG_INFINITY;
+        }
+        self.retirer(id, supprimer);
+    }
+
+    /// Retire une entrée de la liste (elle reste dans l'historique). `supprimer` (terminé
+    /// seulement) : son fichier part aussi à la corbeille (vidéo : avec ses .srt ; torrent : son
+    /// fichier ou son dossier, partage arrêté), jamais rien hors de son dossier ; absent = rien.
+    /// Le dossier d'une archive extraite reste.
+    fn retirer(&mut self, id: u64, supprimer: bool) {
+        let Some(i) = self.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        // Fini avant l'historique (file d'une version précédente) : noté en partant.
+        let e = &self.entries[i];
+        if matches!(
+            e.status,
+            Status::Done | Status::Failed(_) | Status::Canceled
+        ) && !self.historique.iter().any(|t| t.entree.id == id)
+        {
+            historique::noter(&mut self.historique, e, secondes(), 0, 0, None);
+            self.hist_sale = true;
+        }
+        let fichiers = if supprimer && e.status == Status::Done {
+            // Chemin écrit à la fin (nom final, dossier d'un torrent), sinon dossier + nom.
+            let chemin = self
+                .historique
+                .iter()
+                .find(|t| t.entree.id == id)
+                .and_then(|t| t.chemin.clone())
+                .map(PathBuf::from)
+                .or_else(|| e.name.as_ref().map(|n| Path::new(&e.dir).join(n)));
+            let srt = matches!(&e.kind, Kind::Video { options, .. } if options.srt);
+            let torrent = matches!(e.kind, Kind::Torrent { .. });
+            chemin.map_or_else(Vec::new, |c| {
+                apres::a_supprimer(Path::new(&e.dir), &c, torrent, srt)
+            })
+        } else {
+            Vec::new()
+        };
+        // Torrent : sort de la session (partage arrêté, fichiers relâchés) avant la corbeille.
+        delete_parts(&self.entries[i], false);
+        if !fichiers.is_empty() {
+            std::thread::spawn(move || {
+                if let Err(m) = crate::systeme::corbeille(&fichiers) {
+                    eprintln!("corbeille : {m}");
                 }
-            }
+            });
+        }
+        let e = self.entries.remove(i);
+        self.partants.push((i, e, self.now));
+        self.born.remove(&id);
+        self.jobs.remove(&id);
+        if self.selected == Some(id) {
+            self.selected = None;
         }
     }
 
@@ -3792,6 +3869,26 @@ impl App {
                             interrupteur(ui, &mut self.settings.reduce_motion);
                         },
                     );
+                    // Windows seulement (montré aussi en capture).
+                    if cfg!(windows) || self.capture.is_some() {
+                        separateur(ui);
+                        reglage(
+                            ui,
+                            t(l, "Show fluxdl in the Start menu"),
+                            t(l, "Found by Windows search. The button adds a shortcut on the desktop."),
+                            |ui| {
+                                if interrupteur(ui, &mut self.settings.start_menu).changed() {
+                                    crate::raccourci::menu_demarrer(self.settings.start_menu);
+                                }
+                                ui.add_space(12.0);
+                                let txt = t(l, "Desktop shortcut");
+                                let w = ui.painter().layout_no_wrap(txt.into(), demi(13.5), TEXTE).size().x + 44.0;
+                                if bouton_secondaire(ui, txt, None, vec2(w, 36.0)).clicked() {
+                                    crate::raccourci::bureau();
+                                }
+                            },
+                        );
+                    }
                     separateur(ui);
                     reglage(
                         ui,
@@ -3846,6 +3943,23 @@ impl App {
                             let saisi = rep.has_focus();
                             ui.data_mut(|d| d.insert_temp(cle, saisi));
                             rep.on_hover_text(&self.settings.folder);
+                        },
+                    );
+                    separateur(ui);
+                    reglage(
+                        ui,
+                        t(l, "Removing a finished download"),
+                        t(l, "Its cross in the list: ask, keep the file, or move the file to the Recycle Bin."),
+                        |ui| {
+                            segmente(
+                                ui,
+                                &mut self.settings.remove_done,
+                                &[
+                                    (Retrait::Demander, t(l, "Ask")),
+                                    (Retrait::Garder, t(l, "Keep")),
+                                    (Retrait::Supprimer, t(l, "Delete")),
+                                ],
+                            );
                         },
                     );
                     separateur(ui);
@@ -4117,7 +4231,7 @@ impl App {
         let f = *frame;
         let dir = dir.clone();
         // Assez d'images entre le changement de vue et la capture pour finir les animations.
-        let vues: [(Tab, Lang, &str); 75] = [
+        let vues: [(Tab, Lang, &str); 79] = [
             (Tab::Downloads, Lang::En, "downloads"),
             (Tab::Benchmark, Lang::En, "benchmark"),
             (Tab::Settings, Lang::En, "settings"),
@@ -4193,6 +4307,10 @@ impl App {
             (Tab::Stats, Lang::Fr, "lotK_not_measured_fr"),
             (Tab::Stats, Lang::Fr, "lotK_reset_fr"),
             (Tab::Stats, Lang::En, "lotK_reset_en"),
+            (Tab::Downloads, Lang::Fr, "lotL_remove_fr"),
+            (Tab::Downloads, Lang::En, "lotL_remove_en"),
+            (Tab::Settings, Lang::Fr, "lotL_settings_fr"),
+            (Tab::Settings, Lang::En, "lotL_settings_en"),
         ];
         for (i, (tab, lang, nom)) in vues.into_iter().enumerate() {
             let k = 30 * (i as u32 + 1);
@@ -4205,6 +4323,9 @@ impl App {
                 }
                 if nom == "lotJ_settings_fr" {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1180.0, 760.0)));
+                }
+                if nom.starts_with("lotL") {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1180.0, 1000.0)));
                 }
                 if nom.starts_with("lotK") {
                     let taille = match nom {
@@ -4500,6 +4621,17 @@ impl App {
             "lotJ_plan_fr" => {
                 self.settings.plan_start = Some(450);
                 self.vers_plan = true;
+            }
+            "lotL_remove_fr" | "lotL_remove_en" => {
+                self.selected = Some(2);
+                self.modale = Some(Modale::Retirer {
+                    id: 2,
+                    ne_plus: false,
+                });
+            }
+            "lotL_settings_fr" | "lotL_settings_en" => {
+                self.settings.folder = "/home/camille/Documents/Téléchargements/dl".into();
+                self.defile = Some(0.0);
             }
             "lotJ_extract_again_fr" => {
                 self.selected = Some(2);
@@ -6413,6 +6545,87 @@ mod tests {
 
     /// 0.2.9 : action de fin jamais au lancement ni après un échec ou une pause ; compte à
     /// rebours de 60 s puis la commande (fausse ici : jamais de vraie veille ni d'arrêt).
+    /// Lot L : croix d'un téléchargement terminé : question, choix mémorisé, fichier envoyé à
+    /// la corbeille (supprimé sous Linux) seulement dans le dossier de l'entrée, absent = retiré
+    /// sans erreur ; en échec : retiré sans question, rien supprimé.
+    #[test]
+    fn retirer_un_termine() {
+        let d = std::env::temp_dir().join(format!("fluxdl-test-retirer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let dl = d.join("dl");
+        std::fs::create_dir_all(&dl).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Some(d.join("cap")), None);
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+        app.jobs.clear();
+        app.modale = None;
+        app.entries.clear();
+        let ajoute = |app: &mut App, nom: &str, status: Status| {
+            let id = app.nouvelle(format!("http://h/{nom}"), Kind::Http).id;
+            let e = app.entries.last_mut().unwrap();
+            (e.dir, e.name, e.status) = (dl.display().to_string(), Some(nom.into()), status);
+            id
+        };
+        let pos = |app: &App, id| app.entries.iter().position(|e| e.id == id).unwrap();
+        let attendre_absent = |p: &Path| {
+            for _ in 0..100 {
+                if !p.exists() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        for n in ["a.zip", "b.zip", "c.zip", "x.zip"] {
+            std::fs::write(dl.join(n), b"x").unwrap();
+        }
+        std::fs::write(d.join("dehors.zip"), b"x").unwrap();
+        // Demander (défaut) : la fenêtre ; « Retirer de la liste » : le fichier reste.
+        assert_eq!(app.settings.remove_done, Retrait::Demander);
+        let a = ajoute(&mut app, "a.zip", Status::Done);
+        app.act(pos(&app, a), Act::Remove);
+        assert!(matches!(app.modale, Some(Modale::Retirer { id, ne_plus: false }) if id == a));
+        app.modale = None;
+        app.retrait_choisi(a, false, false);
+        assert!(app.entries.iter().all(|e| e.id != a));
+        assert_eq!(app.settings.remove_done, Retrait::Demander);
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(dl.join("a.zip").exists());
+        // « Supprimer aussi » + « Ne plus demander » : supprimé, choix gardé.
+        let b = ajoute(&mut app, "b.zip", Status::Done);
+        app.retrait_choisi(b, true, true);
+        assert_eq!(app.settings.remove_done, Retrait::Supprimer);
+        assert!(attendre_absent(&dl.join("b.zip")));
+        // Réglage « Supprimer » : plus de question ; nom qui sort du dossier : rien supprimé.
+        let c = ajoute(&mut app, "c.zip", Status::Done);
+        app.act(pos(&app, c), Act::Remove);
+        assert!(app.modale.is_none());
+        assert!(attendre_absent(&dl.join("c.zip")));
+        let h = ajoute(&mut app, "../dehors.zip", Status::Done);
+        app.act(pos(&app, h), Act::Remove);
+        assert!(app.entries.iter().all(|e| e.id != h));
+        // Fichier déjà effacé à la main : retiré sans erreur.
+        let z = ajoute(&mut app, "absent.zip", Status::Done);
+        app.act(pos(&app, z), Act::Remove);
+        assert!(app.entries.iter().all(|e| e.id != z));
+        // En échec : jamais de question ni de suppression.
+        let x = ajoute(&mut app, "x.zip", Status::Failed("HTTP 500".into()));
+        app.act(pos(&app, x), Act::Remove);
+        assert!(app.modale.is_none() && app.entries.is_empty());
+        // Réglage « Garder » : retiré, fichier gardé.
+        app.settings.remove_done = Retrait::Garder;
+        std::fs::write(dl.join("g.zip"), b"x").unwrap();
+        let g = ajoute(&mut app, "g.zip", Status::Done);
+        app.act(pos(&app, g), Act::Remove);
+        assert!(app.modale.is_none() && app.entries.is_empty());
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(dl.join("g.zip").exists() && dl.join("x.zip").exists());
+        assert!(d.join("dehors.zip").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn action_de_fin_apres_compte_a_rebours() {
         static APPELS: Mutex<Vec<bool>> = Mutex::new(Vec::new());

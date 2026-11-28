@@ -14,6 +14,7 @@ mod maj;
 mod motw;
 mod plan;
 mod presse;
+mod raccourci;
 mod serveur;
 mod stats;
 mod store;

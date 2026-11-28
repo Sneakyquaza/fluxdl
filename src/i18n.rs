@@ -932,6 +932,34 @@ const FR: &[(&str, &str)] = &[
     ("Last 30 days", "30 derniers jours"),
     ("Today", "Aujourd'hui"),
     ("By type", "Par type"),
+    ("Remove this download?", "Retirer ce téléchargement ?"),
+    (
+        "Remove it from the list only (the file stays), or also move the file to the Recycle Bin.",
+        "Le retirer de la liste seulement (le fichier reste), ou envoyer aussi le fichier à la corbeille.",
+    ),
+    ("The extracted folder is kept.", "Le dossier extrait est gardé."),
+    ("Don't ask again", "Ne plus demander"),
+    ("Changeable in Settings", "Modifiable dans les Réglages"),
+    ("Delete the file too", "Supprimer aussi le fichier"),
+    ("Remove from list…", "Retirer de la liste…"),
+    (
+        "Remove from list and move the file to the Recycle Bin",
+        "Retirer de la liste et envoyer le fichier à la corbeille",
+    ),
+    ("Removing a finished download", "En retirant un téléchargement terminé"),
+    (
+        "Its cross in the list: ask, keep the file, or move the file to the Recycle Bin.",
+        "Sa croix dans la liste : demander, garder le fichier ou l'envoyer à la corbeille.",
+    ),
+    ("Ask", "Demander"),
+    ("Keep", "Garder"),
+    ("Delete", "Supprimer"),
+    ("Show fluxdl in the Start menu", "Afficher fluxdl dans le menu Démarrer"),
+    (
+        "Found by Windows search. The button adds a shortcut on the desktop.",
+        "Trouvable par la recherche Windows. Le bouton ajoute un raccourci sur le Bureau.",
+    ),
+    ("Desktop shortcut", "Raccourci sur le Bureau"),
 ];
 
 pub fn t(lang: Lang, en: &'static str) -> &'static str {

@@ -36,6 +36,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.15", default-features = false }
+# Corbeille (SHFileOperationW) et raccourci du menu Démarrer (IShellLinkW) : même version que
+# celle déjà tirée par librqbit, pas de nouvelle crate.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
 
 [dev-dependencies]
 # Tests : archives 7z créées à la volée.
