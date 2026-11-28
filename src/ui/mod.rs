@@ -5416,15 +5416,16 @@ fn octets_parts(n: u64) -> (String, &'static str) {
     let fr = UNITES_FR.load(Ordering::Relaxed);
     let n = n as f64;
     let (v, i) = match n {
+        n if n >= 1e12 => (format!("{:.2}", n / 1e12), 4),
         n if n >= 1e9 => (format!("{:.2}", n / 1e9), 3),
         n if n >= 1e6 => (format!("{:.1}", n / 1e6), 2),
         n if n >= 1e3 => (format!("{:.0}", n / 1e3), 1),
         n => (format!("{n:.0}"), 0),
     };
     if fr {
-        (v.replace('.', ","), ["o", "ko", "Mo", "Go"][i])
+        (v.replace('.', ","), ["o", "ko", "Mo", "Go", "To"][i])
     } else {
-        (v, ["B", "kB", "MB", "GB"][i])
+        (v, ["B", "kB", "MB", "GB", "TB"][i])
     }
 }
 
