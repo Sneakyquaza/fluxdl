@@ -567,10 +567,23 @@ pub fn nom_dossier(titre: &str) -> String {
     }
 }
 
-/// Ligne de progression (`--progress-template`) : « fluxdl <reçus> <total> <estimé> <ext> ».
+/// Ligne de progression (`--progress-template`) : « fluxdl <reçus> <total> <estimé> <ext> <fichier> ».
 /// Sous-titres et miniature ne comptent pas (sinon « 100 % de 2 ko » avant la vidéo).
+#[cfg(test)]
 pub fn progression(l: &str) -> Option<(u64, Option<u64>)> {
-    let mut m = l.strip_prefix("fluxdl ")?.split_whitespace();
+    progression_fichier(l).map(|(r, t, _)| (r, t))
+}
+
+/// Comme `progression`, avec le fichier en cours d'écriture (dernier champ, peut contenir des
+/// espaces ; absent des anciennes lignes).
+pub fn progression_fichier(l: &str) -> Option<(u64, Option<u64>, Option<&str>)> {
+    let corps = l.strip_prefix("fluxdl ")?;
+    let fichier = corps
+        .splitn(5, ' ')
+        .nth(4)
+        .map(str::trim)
+        .filter(|f| !f.is_empty() && *f != "NA");
+    let mut m = corps.split_whitespace();
     let n = |s: Option<&str>| s.and_then(|s| s.parse::<f64>().ok()).map(|v| v as u64);
     let recus = n(m.next())?;
     let (total, estime) = (n(m.next()), n(m.next()));
@@ -583,7 +596,41 @@ pub fn progression(l: &str) -> Option<(u64, Option<u64>)> {
     }) {
         return None;
     }
-    Some((recus, total.or(estime)))
+    Some((recus, total.or(estime), fichier))
+}
+
+/// Cumul des octets de plusieurs fichiers de suite (image puis son). Un nouveau fichier est
+/// reconnu par son nom ; dans un même fichier le compteur ne recule jamais (yt-dlp, fragments
+/// HLS en parallèle : `downloaded_bytes` recule parfois de quelques Mo, ce qui ajoutait la taille
+/// estimée entière à chaque recul : « 504 Go / 511 Go » pour une VOD Twitch de 12 Go).
+#[derive(Default)]
+pub struct Cumul {
+    base: u64,
+    dernier: u64,
+    dernier_total: u64,
+    fichier: Option<String>,
+}
+
+impl Cumul {
+    /// Octets faits et taille totale estimée après une ligne.
+    pub fn ligne(&mut self, recus: u64, total: Option<u64>, fichier: Option<&str>) -> (u64, u64) {
+        let nouveau = match (fichier, &self.fichier) {
+            (Some(f), Some(avant)) => f != avant,
+            (Some(_), None) => self.dernier > 0,
+            // Anciennes lignes sans nom : un gros recul = fichier suivant.
+            (None, _) => recus + (1 << 20) < self.dernier,
+        };
+        if nouveau {
+            self.base += self.dernier;
+            self.dernier = 0;
+        }
+        if let Some(f) = fichier {
+            self.fichier = Some(f.to_string());
+        }
+        self.dernier = self.dernier.max(recus);
+        self.dernier_total = total.unwrap_or(self.dernier).max(self.dernier);
+        (self.base + self.dernier, self.base + self.dernier_total)
+    }
 }
 
 /// « 1:02:03 », « 2:03 », « 45 » → secondes (minutes et secondes < 60 après le premier champ).
@@ -712,7 +759,7 @@ pub fn debut_possible(url: &str) -> bool {
     crate::cookies::site_de(url) == "youtube.com"
 }
 
-const MODELE: &str = "download:fluxdl %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(info.ext)s";
+const MODELE: &str = "download:fluxdl %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(info.ext)s %(progress.filename)s";
 
 /// Emplacements de yt-dlp, ffmpeg (dossier de ffmpeg, pour `--ffmpeg-location`) et deno.
 #[derive(Clone, Debug, Default)]
@@ -982,7 +1029,7 @@ pub fn telecharger(
         l.workers = vec![WorkerStat::default()];
     }
     // Plusieurs fichiers de suite (image puis son) : les octets des précédents s'ajoutent.
-    let (mut base, mut dernier, mut dernier_total) = (0u64, 0u64, 0u64);
+    let mut cumul = Cumul::default();
     let (mut fichier, mut erreurs) = (None, String::new());
     // Sous-titres écrits par yt-dlp : effacés si la vidéo échoue (sinon orphelins).
     let mut sous_titres = Vec::new();
@@ -1001,15 +1048,10 @@ pub fn telecharger(
                     fichier = Some(PathBuf::from(f.trim()));
                 } else if let Some(f) = l.strip_prefix("[info] Writing video subtitles to: ") {
                     sous_titres.push(dir.join(f.trim()));
-                } else if let Some((recus, total)) = progression(&l) {
-                    if recus + (1 << 20) < dernier {
-                        base += dernier_total.max(dernier);
-                    }
-                    dernier = recus;
-                    dernier_total = total.unwrap_or(recus);
+                } else if let Some((recus, total, f)) = progression_fichier(&l) {
+                    let (fait, estime) = cumul.ligne(recus, total, f);
                     let mut lv = ctl.lock();
-                    let fait = base + recus;
-                    let fin = lv.size.unwrap_or(0).max(base + dernier_total).max(fait);
+                    let fin = lv.size.unwrap_or(0).max(estime).max(fait);
                     lv.size = Some(fin);
                     lv.received = fait;
                     lv.workers[0].bytes = fait;
@@ -2280,6 +2322,34 @@ case \"$*\" in\n*\"--print filename\"*) echo lu >> '{0}/lu.log'; printf '%s\\n%s
         assert_eq!(progression("fluxdl 10 20 NA webm"), Some((10, Some(20))));
         assert_eq!(progression("fluxdl 2086 2086 NA vtt"), None);
         assert_eq!(progression("[download] 5%"), None);
+        assert_eq!(
+            progression_fichier("fluxdl 10 NA 20 mp4 /a/b c [x].f137.mp4"),
+            Some((10, Some(20), Some("/a/b c [x].f137.mp4")))
+        );
+    }
+
+    #[test]
+    fn cumul_fragments_et_fichiers() {
+        // HLS, fragments en parallèle : le compteur recule de 2 Mo, rien n'est ajouté.
+        let mut c = Cumul::default();
+        let e = Some(13_000_000_000);
+        assert_eq!(
+            c.ligne(159_953_984, e, Some("v.mp4")),
+            (159_953_984, 13_000_000_000)
+        );
+        assert_eq!(
+            c.ligne(158_643_264, e, Some("v.mp4")),
+            (159_953_984, 13_000_000_000)
+        );
+        assert_eq!(c.ligne(160_000_000, e, Some("v.mp4")).0, 160_000_000);
+        // Image puis son : le son s'ajoute à l'image.
+        let mut c = Cumul::default();
+        c.ligne(100, Some(100), Some("v.f137.mp4"));
+        assert_eq!(c.ligne(5, Some(40), Some("v.f140.m4a")), (105, 140));
+        // Anciennes lignes sans nom : un gros recul reste un fichier suivant.
+        let mut c = Cumul::default();
+        c.ligne(10 << 20, None, None);
+        assert_eq!(c.ligne(5, None, None).0, (10 << 20) + 5);
         assert!(site_video("https://www.youtube.com/watch?v=x"));
         assert!(site_video("https://youtu.be/x"));
         assert!(site_video("https://m.youtube.com/watch?v=x"));

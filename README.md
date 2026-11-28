@@ -56,6 +56,9 @@ A free, open-source multi-connection download manager (Windows + Linux, single e
   files (asked on the first torrent, toggle in Settings, current user only).
 - **Browser extension** (below).
 
+### New in 0.2.16
+- **Fix:** progress of videos downloaded in many parallel fragments (Twitch VODs, HLS) no longer explodes ("504 GB / 511 GB" at "836 MB/s" for a 12 GB VOD): yt-dlp's counter can step back a little with parallel fragments, which was mistaken for the start of a new file. A new file is now recognised by its name, and the counter never goes back within a file.
+
 ### New in 0.2.15
 - **Fix:** the speed graph of a download freezes when it finishes, pauses or fails (it kept scrolling to the right with zeros).
 
