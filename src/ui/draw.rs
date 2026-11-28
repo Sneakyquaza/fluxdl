@@ -427,14 +427,19 @@ pub fn verre(ctx: &egui::Context, r: Rect, rayon: u8, voile: f32) -> Shape {
     v.push(Shape::rect_filled(r, rayon, blanc((voile * 255.0) as u8)));
     v.push(vdeg(r, rayon, blanc(70), Color32::TRANSPARENT));
     // Lustre du haut : bande claire qui s'efface.
-    let bande = Rect::from_min_size(r.min, vec2(r.width(), (r.height() * 0.5).min(56.0)));
-    let cr = CornerRadius {
-        nw: rayon,
-        ne: rayon,
-        sw: 0,
-        se: 0,
-    };
-    v.push(vdeg(bande, cr, blanc(110), Color32::TRANSPARENT));
+    // Posée sur tout `r` (mêmes coins que le panneau) et la rampe étirée : une bande plus basse
+    // que 2 × rayon verrait ses coins réduits par egui et déborderait des coins arrondis.
+    let bande = (r.height() * 0.5).min(56.0);
+    if let Some(t) = TEX.get() {
+        v.push(
+            RectShape::filled(r, rayon, blanc(110))
+                .with_texture(
+                    t.rampe,
+                    Rect::from_min_max(pos2(0.5, 0.0), pos2(0.5, r.height() / bande)),
+                )
+                .into(),
+        );
+    }
     v.push(Shape::rect_stroke(
         r.shrink(1.0),
         rayon.saturating_sub(1),
@@ -1144,14 +1149,17 @@ pub fn bouton_icone_ici(ui: &Ui, r: Rect, id: egui::Id, i: Icone, aide: &str) ->
 fn creux(p: &egui::Painter, r: Rect, rayon: f32) {
     p.rect_filled(r, rayon, blanc(238));
     p.add(vdeg(r, rayon, nuit(26), Color32::TRANSPARENT));
-    let haut = Rect::from_min_size(r.min, vec2(r.width(), 5.0_f32.min(r.height())));
-    let cr = CornerRadius {
-        nw: rayon as u8,
-        ne: rayon as u8,
-        sw: 0,
-        se: 0,
-    };
-    p.add(vdeg(haut, cr, nuit(22), Color32::TRANSPARENT));
+    // Ombre des 5 px du haut, posée sur tout `r` (rampe étirée) : une bande de 5 px verrait ses
+    // coins réduits par egui et déborderait des coins arrondis du champ.
+    if let Some(t) = TEX.get() {
+        p.add(RectShape::filled(r, rayon, nuit(22)).with_texture(
+            t.rampe,
+            Rect::from_min_max(
+                pos2(0.5, 0.0),
+                pos2(0.5, r.height() / 5.0_f32.min(r.height())),
+            ),
+        ));
+    }
 }
 
 /// Champ de saisie d'une ligne : creux blanc, icône facultative, halo bleu au focus.

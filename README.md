@@ -56,6 +56,9 @@ A free, open-source multi-connection download manager (Windows + Linux, single e
   files (asked on the first torrent, toggle in Settings, current user only).
 - **Browser extension** (below).
 
+### New in 0.2.13
+- **Fix:** the top shine of rounded glass buttons and panels (speed limit pill, short buttons) no longer spills past their rounded corners; same for the inner shadow of text fields.
+
 ### New in 0.2.12
 - **Stats page:** how much faster fluxdl was than a single connection (≈ 13×) and the total time saved, total downloaded, succeeded and failed downloads, the last 30 days as a bar chart (hover a day for its size and file count), the share of each file type, best speed, largest file and average connections. The gain is an estimate: the first connection works alone for one second while its speed is measured, then the others join (torrents, yt-dlp alone, speed-limited, small or very short downloads are not counted). Stats are kept when the history is cleared and can be reset.
 - **Polish:** extension cookies are kept in memory only (after a restart, send the link again from the browser), video names without "[id]" unless the name is taken, "Reconnecting…" state, duration and average speed of finished downloads, "Already extracted" dialog, "Disk images" sort category (iso, img, vhd, vhdx, dmg), time typed as HH:MM in scheduling, language at the top of Settings, clearer extension status.
