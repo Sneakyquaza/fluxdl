@@ -67,9 +67,49 @@ pub fn hhmm(m: u16) -> String {
     format!("{:02}:{:02}", m / 60 % 24, m % 60)
 }
 
+/// Heure tapée au clavier : « 2:05 », « 02:05 », « 2h05 », « 14 » (pile) → minutes depuis
+/// minuit ; `None` si ce n'est pas une heure valide (minutes sur 2 chiffres).
+pub fn lire_hhmm(s: &str) -> Option<u16> {
+    let s = s.trim();
+    let (h, m) = s.split_once([':', 'h', 'H', '.']).unwrap_or((s, ""));
+    let (h, m) = (h.trim(), m.trim());
+    let chiffres = |x: &str| x.bytes().all(|b| b.is_ascii_digit());
+    if !(1..=2).contains(&h.len()) || !chiffres(h) || !(m.is_empty() || m.len() == 2 && chiffres(m))
+    {
+        return None;
+    }
+    let (h, m): (u16, u16) = (
+        h.parse().ok()?,
+        if m.is_empty() { 0 } else { m.parse().ok()? },
+    );
+    (h < 24 && m < 60).then_some(h * 60 + m)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heure_au_clavier() {
+        for (s, v) in [
+            ("02:00", Some(120)),
+            ("2:05", Some(125)),
+            (" 23:59 ", Some(1439)),
+            ("7h30", Some(450)),
+            ("14", Some(840)),
+            ("0h", Some(0)),
+            ("24:00", None),
+            ("12:60", None),
+            ("2:5", None),
+            ("", None),
+            ("ab", None),
+            ("1:2:3", None),
+            ("-1:00", None),
+            ("123", None),
+        ] {
+            assert_eq!(lire_hhmm(s), v, "{s:?}");
+        }
+    }
 
     fn hm(h: u16, m: u16) -> u16 {
         h * 60 + m

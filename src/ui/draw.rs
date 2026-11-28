@@ -667,6 +667,10 @@ pub enum Icone {
     Actualiser,
     Copier,
     Horloge,
+    /// Empreinte digitale (SHA-256).
+    Empreinte,
+    /// Pellicule (« Essayer comme vidéo », à ne pas confondre avec Reprendre).
+    Film,
 }
 
 fn trait_(p: &egui::Painter, pts: &[Pos2], s: Stroke) {
@@ -797,6 +801,41 @@ pub fn icone(p: &egui::Painter, r: Rect, i: Icone, c: Color32) {
             p.circle_stroke(q(8.0, 8.0), 6.2 * k, s);
             trait_(p, &[q(8.0, 4.5), q(8.0, 8.0), q(10.8, 9.8)], s);
         }
+        Icone::Empreinte => {
+            // Arcs concentriques ouverts vers le bas, trait central.
+            let s = Stroke::new(1.3 * k, c);
+            for (r, a0, a1) in [(2.2, 3.1, 6.4), (4.3, 2.8, 6.9), (6.4, 3.3, 6.2)] {
+                let pts: Vec<Pos2> = (0..=12)
+                    .map(|i| {
+                        let a = a0 + (a1 - a0) * i as f32 / 12.0;
+                        q(8.0 + r * a.cos(), 9.5 + r * a.sin())
+                    })
+                    .collect();
+                trait_(p, &pts, s);
+            }
+            trait_(p, &[q(8.0, 9.0), q(8.0, 13.5)], s);
+        }
+        Icone::Film => {
+            p.rect_stroke(
+                Rect::from_min_max(q(2.0, 2.5), q(14.0, 13.5)),
+                1.5 * k,
+                s,
+                StrokeKind::Middle,
+            );
+            for x in [4.9, 11.1] {
+                trait_(p, &[q(x, 2.5), q(x, 13.5)], Stroke::new(1.2 * k, c));
+            }
+            // Perforations de chaque côté.
+            for x in [3.45, 12.55] {
+                for y in [4.6, 8.0, 11.4] {
+                    p.rect_filled(
+                        Rect::from_center_size(q(x, y), Vec2::splat(1.3 * k)),
+                        0.0,
+                        c,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -838,6 +877,8 @@ pub enum TypeFichier {
     Disque,
     Document,
     Torrent,
+    Image,
+    Son,
     Autre,
 }
 
@@ -856,7 +897,12 @@ impl TypeFichier {
             "pdf" | "doc" | "docx" | "odt" | "txt" | "md" | "epub" | "rtf" | "xls" | "xlsx"
             | "ppt" | "pptx" | "csv" => TypeFichier::Document,
             "torrent" => TypeFichier::Torrent,
-            _ => TypeFichier::Autre,
+            // Images et son : même table que le tri par type.
+            _ => match crate::apres::categorie(&n) {
+                crate::apres::Categorie::Images => TypeFichier::Image,
+                crate::apres::Categorie::Musique => TypeFichier::Son,
+                _ => TypeFichier::Autre,
+            },
         }
     }
 
@@ -867,6 +913,8 @@ impl TypeFichier {
             TypeFichier::Disque => rgb(0x12, 0xae, 0xa8),
             TypeFichier::Document => rgb(0x2a, 0x7c, 0xe0),
             TypeFichier::Torrent => rgb(0x2b, 0xa8, 0x5a),
+            TypeFichier::Image => rgb(0x9a, 0x5a, 0xd6),
+            TypeFichier::Son => rgb(0xe0, 0x5a, 0x3a),
             TypeFichier::Autre => rgb(0x6a, 0x6c, 0xe6),
         }
     }
@@ -944,6 +992,36 @@ pub fn tuile_fichier(p: &egui::Painter, r: Rect, t: TypeFichier) {
                 }
             }
             TypeFichier::Torrent => aimant(p, q, s),
+            TypeFichier::Image => {
+                // Cadre, montagnes et soleil.
+                p.rect_stroke(
+                    Rect::from_min_max(q(1.5, 2.5), q(14.5, 13.5)),
+                    2.0 * k,
+                    s,
+                    StrokeKind::Middle,
+                );
+                p.add(Shape::convex_polygon(
+                    vec![q(3.0, 12.0), q(6.8, 7.0), q(9.5, 10.2)],
+                    c,
+                    Stroke::NONE,
+                ));
+                p.add(Shape::convex_polygon(
+                    vec![q(7.5, 12.0), q(10.6, 8.2), q(13.0, 12.0)],
+                    c,
+                    Stroke::NONE,
+                ));
+                p.circle_filled(q(11.0, 5.6), 1.4 * k, c);
+            }
+            TypeFichier::Son => {
+                // Deux croches liées.
+                trait_(
+                    p,
+                    &[q(6.0, 12.0), q(6.0, 3.5), q(13.0, 2.0), q(13.0, 10.5)],
+                    s,
+                );
+                p.circle_filled(q(4.5, 12.0), 2.0 * k, c);
+                p.circle_filled(q(11.5, 10.5), 2.0 * k, c);
+            }
             TypeFichier::Autre => page(p),
         }
     }

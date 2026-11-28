@@ -366,8 +366,8 @@ impl App {
         fermer
     }
 
-    /// Bulle du premier lancement : proposer l'extension, une seule fois.
-    pub(super) fn bulle_extension(&mut self, ctx: &egui::Context) {
+    /// La bulle de l'extension est montrée (elle prend alors la place de la carte d'astuces).
+    pub(super) fn bulle_extension_visible(&self) -> bool {
         let maj_visible = matches!(
             self.maj.etat(),
             maj::Etat::Dispo(_)
@@ -375,50 +375,64 @@ impl App {
                 | maj::Etat::Pret(..)
                 | maj::Etat::Echec(_)
         );
-        if self.settings.extension_asked || self.modale.is_some() || maj_visible {
+        !(self.settings.extension_asked
+            || self.modale.is_some()
+            || maj_visible
+            || self.visite.is_some())
+    }
+
+    /// Bulle du premier lancement : proposer l'extension, une seule fois.
+    pub(super) fn bulle_extension(&mut self, ctx: &egui::Context) {
+        if !self.bulle_extension_visible() {
             return;
         }
         let l = self.settings.lang;
         let ecran = ctx.content_rect();
-        let taille = vec2(380.0, 112.0);
-        let pos = ecran.max - taille - vec2(28.0, 26.0);
+        // Dans la barre latérale, à la place de la carte d'astuces : ne couvre ni le détail
+        // (graphe) ni les réglages.
+        let w = 204.0;
         egui::Area::new(egui::Id::unique("bulle-extension"))
             .order(egui::Order::Foreground)
-            .fixed_pos(pos)
+            .pivot(Align2::LEFT_BOTTOM)
+            .fixed_pos(pos2(ecran.left() + 26.0, ecran.bottom() - 64.0))
             .show(ctx, |ui| {
-                let (r, _) = ui.allocate_exact_size(taille, Sense::hover());
-                let p = ui.painter();
+                let p = ui.painter().clone();
+                let titre = p.layout(
+                    t(l, "Add fluxdl to your browser").into(),
+                    demi(14.5),
+                    TITRE,
+                    w - 66.0,
+                );
+                let texte = p.layout(
+                    t(l, "Right-click menu, capture of browser downloads.").into(),
+                    regulier(12.5),
+                    TEXTE2,
+                    w - 24.0,
+                );
+                let haut = titre.size().y.max(34.0);
+                let h = 12.0 + haut + 8.0 + texte.size().y + 12.0 + 30.0 + 12.0;
+                let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
                 p.add(lueur(
                     r.expand(2.0),
                     rgb(0x5c, 0xc8, 0xff).gamma_multiply(0.35),
                     14.0,
                 ));
-                p.add(verre(ui.ctx(), r, 16, 0.84));
-                let c = pos2(r.left() + 34.0, r.top() + 36.0);
-                orbe(p, c, 17.0, GEL_BLEU);
-                icone_relief(p, Rect::from_center_size(c, Vec2::splat(16.0)), Icone::Lien);
-                let x = r.left() + 62.0;
-                let g = ligne(
-                    ui,
-                    t(l, "Add fluxdl to your browser"),
-                    demi(14.5),
-                    TITRE,
-                    r.right() - x - 14.0,
+                p.add(verre(ui.ctx(), r, 16, 0.95));
+                let c = pos2(r.left() + 29.0, r.top() + 12.0 + haut / 2.0);
+                orbe(&p, c, 17.0, GEL_BLEU);
+                icone_relief(
+                    &p,
+                    Rect::from_center_size(c, Vec2::splat(16.0)),
+                    Icone::Lien,
                 );
-                p.galley(pos2(x, r.top() + 27.0 - g.size().y / 2.0), g, TITRE);
-                let g = ligne(
-                    ui,
-                    t(l, "Right-click menu, capture of browser downloads."),
-                    regulier(12.5),
-                    TEXTE2,
-                    r.right() - x - 14.0,
-                );
-                p.galley(pos2(x, r.top() + 47.0 - g.size().y / 2.0), g, TEXTE2);
+                let y = r.top() + 12.0 + (haut - titre.size().y) / 2.0;
+                p.galley(pos2(r.left() + 54.0, y), titre, TITRE);
+                p.galley(pos2(r.left() + 12.0, r.top() + 20.0 + haut), texte, TEXTE2);
                 let bp = Rect::from_min_size(
-                    pos2(r.right() - 16.0 - 130.0, r.bottom() - 44.0),
-                    vec2(130.0, 30.0),
+                    pos2(r.right() - 12.0 - 102.0, r.bottom() - 42.0),
+                    vec2(102.0, 30.0),
                 );
-                let bl = Rect::from_min_size(pos2(bp.left() - 98.0, bp.top()), vec2(90.0, 30.0));
+                let bl = Rect::from_min_size(pos2(r.left() + 12.0, bp.top()), vec2(74.0, 30.0));
                 let plus_tard = a_la_place(ui, bl, |ui| {
                     bouton_secondaire(ui, t(l, "Later"), None, bl.size())
                 });

@@ -82,6 +82,17 @@ async function init() {
 
   $("test").addEventListener("click", testConnection);
 
+  // Orbes grises jamais muettes : « pas encore connecté », ou l'état réel si un jeton est là
+  $("pairMsg").textContent = t("statusNotYet");
+  setTest("", t("statusNotYet"));
+  if (s.token) {
+    testConnection().then(() => {
+      if (!$("orb").classList.contains("on")) return;
+      $("pairOrb").className = "orb on";
+      $("pairMsg").textContent = t("pairPaired");
+    });
+  }
+
   // Appairage automatique ; Firefox : l'accès à 127.0.0.1 se demande dans le même clic
   const pair = async () => {
     $("pair").disabled = true;

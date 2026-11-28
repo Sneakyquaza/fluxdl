@@ -611,6 +611,17 @@ pub fn hms(t: u32) -> String {
     format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
 }
 
+/// Nom du fichier d'une vidéo (sans extension).
+#[derive(Clone, Debug, PartialEq)]
+pub enum NomVideo {
+    /// 1er lancement : titre seul, « titre [id] » si un fichier de ce nom est déjà là.
+    AChoisir,
+    /// Choisi au 1er lancement (gardé dans l'entrée) : les reprises écrivent le même fichier.
+    Choisi(String),
+    /// « titre [id] » : entrée commencée avant 0.2.12 sans nom connu (reprise de son `.part`).
+    AvecId,
+}
+
 /// Ce que l'utilisateur a choisi pour une vidéo (gardé dans queue.json, sans les cookies).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tache {
@@ -621,6 +632,7 @@ pub struct Tache {
     /// Live YouTube en cours : depuis son début (`--live-from-start`) plutôt que maintenant.
     pub debut: bool,
     pub sortie: Sortie,
+    pub nom: NomVideo,
 }
 
 impl Tache {
@@ -667,18 +679,25 @@ impl Tache {
         if s.chapters {
             ajoute(&["--embed-chapters"]);
         }
-        let mut nom = "%(title).150B [%(id)s]".to_string();
+        let mut nom = match &self.nom {
+            NomVideo::AChoisir => "%(title).150B".to_string(),
+            // Nom déjà complet (passage compris) ; `%` littéral doublé pour yt-dlp.
+            NomVideo::Choisi(n) => n.replace('%', "%%"),
+            NomVideo::AvecId => "%(title).150B [%(id)s]".to_string(),
+        };
         if let Some((de, a_)) = self.section {
             a.extend([
                 "--download-sections".into(),
                 format!("*{}-{}", hms(de), hms(a_)),
             ]);
             // Le passage n'écrase pas la vidéo entière (ni un autre passage).
-            nom += &format!(
-                " {}-{}",
-                hms(de).replace(':', "."),
-                hms(a_).replace(':', ".")
-            );
+            if !matches!(self.nom, NomVideo::Choisi(_)) {
+                nom += &format!(
+                    " {}-{}",
+                    hms(de).replace(':', "."),
+                    hms(a_).replace(':', ".")
+                );
+            }
         }
         if self.debut {
             a.push("--live-from-start".into());
@@ -861,8 +880,43 @@ pub fn telecharger(
     let mut deja = None;
     // raccourci : son seul (extraction -x), passage et live restent à yt-dlp ; les passer au
     // moteur si les liens directs donnent satisfaction.
-    if tache.section.is_none() && !tache.debut && !tache.qualite.audio() {
-        if let Some(mut d) = liens_directs(o, url, dir, tache, cookies, ctl)? {
+    let directs_possibles = tache.section.is_none() && !tache.debut && !tache.qualite.audio();
+    // raccourci : son, passage et live lisent les infos une fois de plus au 1er lancement
+    // (pour le nom) ; deux vidéos du même titre lancées ensemble peuvent prendre le même nom.
+    let infos = if directs_possibles || tache.nom == NomVideo::AChoisir {
+        lire_choix(o, url, dir, tache, cookies, ctl)?
+    } else {
+        None
+    };
+    if ctl.stop.load(Ordering::Relaxed) {
+        return Ok(Outcome::Stopped);
+    }
+    // 1er lancement : nom choisi une fois, montré et gardé dans l'entrée (reprises) ; infos
+    // illisibles → ancien modèle « titre [id] » (yt-dlp dira l'erreur).
+    let nommee;
+    let tache = if tache.nom == NomVideo::AChoisir {
+        let choix = infos.as_deref().and_then(|s| nom_libre(s, dir));
+        if let Some((_, f)) = &choix {
+            ctl.lock().file_name = Some(f.clone());
+        }
+        nommee = Tache {
+            nom: choix.map_or(NomVideo::AvecId, |(n, _)| NomVideo::Choisi(n)),
+            ..tache.clone()
+        };
+        &nommee
+    } else {
+        tache
+    };
+    if directs_possibles {
+        if let Some(mut d) = infos.as_deref().and_then(|s| directs(s, dir)) {
+            // Nom choisi (« [id] » ajouté peut-être) plutôt que celui lu avec le modèle.
+            if let NomVideo::Choisi(n) = &tache.nom {
+                let ext = d
+                    .fichier
+                    .extension()
+                    .map(|e| e.to_string_lossy().into_owned());
+                d.fichier = dir.join(format!("{n}.{}", ext.unwrap_or_default()));
+            }
             let ajouts = tache.sortie.ajouts();
             // Pas de miniature dans un webm : yt-dlp fusionne alors en mkv, la fusion maison
             // aussi (même nom que celui que cherchera la passe finale).
@@ -885,7 +939,11 @@ pub fn telecharger(
                         for f in temporaires(&d) {
                             let _ = std::fs::remove_file(f);
                         }
-                        *ctl.lock() = Live::default();
+                        let nom = ctl.lock().file_name.take();
+                        *ctl.lock() = Live {
+                            file_name: nom,
+                            ..Default::default()
+                        };
                     }
                 }
             }
@@ -1072,17 +1130,49 @@ fn directs(sortie: &str, dir: &Path) -> Option<Directs> {
     })
 }
 
-/// yt-dlp choisit le format (mêmes arguments que le téléchargement) sans rien télécharger.
-/// Arrêt demandé : yt-dlp est tué, `None`. Vidéo réservée aux abonnés : `ERR_ABONNES` tout de
-/// suite (pas de nouvel essai par yt-dlp seul).
-fn liens_directs(
+/// 1er lancement : nom sans extension et nom du fichier d'après la sortie de `--print filename
+/// --print "%()j"` (modèle sans « [id] ») ; « titre [id] » si un fichier commence déjà par
+/// « titre. » dans `dir` (une autre vidéo du même titre, ou la même retéléchargée).
+fn nom_libre(sortie: &str, dir: &Path) -> Option<(String, String)> {
+    let mut l = sortie.lines().filter(|l| !l.trim().is_empty());
+    let fichier = Path::new(l.next()?.trim()).file_name()?.to_owned();
+    let fichier = Path::new(&fichier);
+    let id = serde_json::from_str::<serde_json::Value>(l.next()?).ok()?["id"]
+        .as_str()?
+        .to_string();
+    let titre = fichier.file_stem()?.to_string_lossy().into_owned();
+    let ext = fichier
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned());
+    let debut = format!("{titre}.");
+    let pris = std::fs::read_dir(dir).is_ok_and(|rd| {
+        rd.flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(&debut))
+    });
+    let nom = if pris {
+        format!("{titre} [{id}]")
+    } else {
+        titre
+    };
+    let f = match ext {
+        Some(e) => format!("{nom}.{e}"),
+        None => nom.clone(),
+    };
+    Some((nom, f))
+}
+
+/// yt-dlp choisit le format et le nom (mêmes arguments que le téléchargement) sans rien
+/// télécharger : sortie de `--print filename --print "%()j"`. Arrêt demandé : yt-dlp est tué,
+/// `None`. Vidéo réservée aux abonnés : `ERR_ABONNES` tout de suite (pas de nouvel essai par
+/// yt-dlp seul).
+fn lire_choix(
     o: &Outils,
     url: &str,
     dir: &Path,
     tache: &Tache,
     cookies: Option<&Path>,
     ctl: &Control,
-) -> Result<Option<Directs>, String> {
+) -> Result<Option<String>, String> {
     let Some(yt) = o.ytdlp.as_ref() else {
         return Ok(None);
     };
@@ -1118,7 +1208,7 @@ fn liens_directs(
         }
     };
     if fils.wait().is_ok_and(|e| e.success()) {
-        return Ok(directs(&String::from_utf8_lossy(&s), dir));
+        return Ok(Some(String::from_utf8_lossy(&s).into_owned()));
     }
     let e = derniere_erreur(&String::from_utf8_lossy(&err.recv().unwrap_or_default()));
     if e == ERR_ABONNES {
@@ -1665,6 +1755,7 @@ mod tests {
             section: Some((60, 3723)),
             debut: false,
             sortie: Sortie::default(),
+            nom: NomVideo::AvecId,
         };
         let a = t.args();
         let apres = |o: &str| a.iter().position(|x| x == o).map(|i| a[i + 1].as_str());
@@ -1807,6 +1898,7 @@ mod tests {
             section: None,
             debut: false,
             sortie: Sortie::default(),
+            nom: NomVideo::AvecId,
         };
         let lance = |sortie: String| {
             std::fs::write(d.join("sortie.txt"), sortie).unwrap();
@@ -1949,6 +2041,91 @@ mod tests {
         assert_eq!(ctl.snapshot().size, None);
     }
 
+    /// Lot J (25) : nom sans « [id] » au 1er lancement, « [id] » seulement si le nom est déjà
+    /// pris ; nom choisi montré tout de suite (`file_name`) et réutilisé tel quel à la reprise.
+    #[cfg(unix)]
+    #[test]
+    fn nom_sans_id_sauf_doublon() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("fluxdl-test-nom-{}", std::process::id()));
+        let dl = d.join("dl");
+        std::fs::create_dir_all(&dl).unwrap();
+        // Lecture : nom d'après le modèle + JSON (HLS : pas de liens directs) ; téléchargement :
+        // arguments notés, fichier final annoncé.
+        let yt = d.join("yt-dlp");
+        std::fs::write(
+            &yt,
+            format!(
+                "#!/bin/sh
+case \"$*\" in\n*\"--print filename\"*) echo lu >> '{0}/lu.log'; printf '%s\\n%s\\n' '{1}/Titre: 50% off.mp4' '{{\"id\":\"abc\",\"url\":\"https://h/x.m3u8\",\"protocol\":\"m3u8_native\"}}' ;;\n*) echo \"$*\" >> '{0}/dl.log'; echo 'fluxdl-fichier {1}/f.mp4' ;;\nesac\n",
+                d.display(),
+                dl.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&yt, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let o = Outils {
+            ytdlp: Some(yt),
+            ..Default::default()
+        };
+        let lance = |nom: NomVideo| {
+            let ctl = Arc::new(Control::default());
+            let tache = Tache {
+                qualite: Qualite::Best,
+                estimation: None,
+                section: None,
+                debut: false,
+                sortie: Sortie::default(),
+                nom,
+            };
+            let r = telecharger(
+                &o,
+                "https://www.youtube.com/watch?v=abc",
+                &dl,
+                &tache,
+                None,
+                4,
+                &ctl,
+            );
+            assert!(r.is_ok(), "{r:?}");
+            let log = std::fs::read_to_string(d.join("dl.log")).unwrap();
+            log.lines().last().unwrap().to_string()
+        };
+        let lu = || std::fs::read_to_string(d.join("lu.log")).map_or(0, |s| s.lines().count());
+        assert!(lance(NomVideo::AChoisir).contains("-o Titre: 50%% off.%(ext)s"));
+        // Fichier d'une autre vidéo du même titre : « [id] ».
+        std::fs::write(dl.join("Titre: 50% off.webm"), b"autre").unwrap();
+        assert!(lance(NomVideo::AChoisir).contains("-o Titre: 50%% off [abc].%(ext)s"));
+        assert_eq!(lu(), 2);
+        // Reprise : le nom gardé, tel quel (même si un autre fichier le prend entre-temps).
+        let n = lance(NomVideo::Choisi("Titre: 50% off [abc]".into()));
+        assert!(n.contains("-o Titre: 50%% off [abc].%(ext)s"), "{n}");
+        let (s, f) = nom_libre("/x/T.mp4\n{\"id\":\"i\"}\n", &dl).unwrap();
+        assert_eq!((s.as_str(), f.as_str()), ("T", "T.mp4"));
+        // Passage : le nom choisi le contient déjà, pas ajouté deux fois.
+        let t = Tache {
+            qualite: Qualite::Best,
+            estimation: None,
+            section: Some((1, 2)),
+            debut: false,
+            sortie: Sortie::default(),
+            nom: NomVideo::Choisi("T 00.00.01-00.00.02".into()),
+        };
+        assert!(t
+            .args()
+            .join(" ")
+            .ends_with("-o T 00.00.01-00.00.02.%(ext)s"));
+        let t = Tache {
+            nom: NomVideo::AChoisir,
+            ..t
+        };
+        assert!(t
+            .args()
+            .join(" ")
+            .ends_with("-o %(title).150B 00.00.01-00.00.02.%(ext)s"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// 0.2.9 : image + son par le moteur : jauge cumulée monotone, nom final affiché ; arrêt
     /// pendant la fusion (parties gardées) puis reprise sans retélécharger ; arrêt pendant
     /// `--print`.
@@ -1996,6 +2173,7 @@ mod tests {
                     section: None,
                     debut: false,
                     sortie: Sortie::default(),
+                    nom: NomVideo::AvecId,
                 };
                 telecharger(
                     &o,
@@ -2129,6 +2307,7 @@ mod tests {
             section: None,
             debut: false,
             sortie: Sortie::default(),
+            nom: NomVideo::AvecId,
         };
         let ctl = Arc::new(Control::default());
         let r = telecharger(
@@ -2179,6 +2358,7 @@ mod tests {
             section: Some((0, 20)),
             debut: false,
             sortie: Sortie::default(),
+            nom: NomVideo::AvecId,
         };
         let ctl = Arc::new(Control::default());
         let r = telecharger(
@@ -2208,6 +2388,7 @@ mod tests {
                 section: None,
                 debut: false,
                 sortie,
+                nom: NomVideo::AvecId,
             }
             .args()
             .join(" ")
@@ -2417,6 +2598,7 @@ mod tests {
                 mp4: true,
                 ..Default::default()
             },
+            nom: NomVideo::AvecId,
         };
         // Avertissement de la dernière passe (`Live.avis`).
         let avis = std::cell::RefCell::new(None);

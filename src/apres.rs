@@ -15,22 +15,24 @@ pub enum Categorie {
     Images,
     Documents,
     Archives,
+    ImagesDisque,
     Programmes,
     Autres,
 }
 
-pub const CATEGORIES: [Categorie; 7] = [
+pub const CATEGORIES: [Categorie; 8] = [
     Categorie::Videos,
     Categorie::Musique,
     Categorie::Images,
     Categorie::Documents,
     Categorie::Archives,
+    Categorie::ImagesDisque,
     Categorie::Programmes,
     Categorie::Autres,
 ];
 
 /// Extensions (minuscules) de chaque catégorie ; le reste va dans « Autres ».
-const EXTENSIONS: [(Categorie, &[&str]); 6] = [
+const EXTENSIONS: [(Categorie, &[&str]); 7] = [
     (
         Categorie::Videos,
         &[
@@ -65,10 +67,13 @@ const EXTENSIONS: [(Categorie, &[&str]); 6] = [
         ],
     ),
     (
+        Categorie::ImagesDisque,
+        &["iso", "img", "vhd", "vhdx", "dmg"],
+    ),
+    (
         Categorie::Programmes,
         &[
-            "exe", "msi", "msix", "appx", "apk", "deb", "rpm", "appimage", "dmg", "pkg", "iso",
-            "img", "jar",
+            "exe", "msi", "msix", "appx", "apk", "deb", "rpm", "appimage", "pkg", "jar",
         ],
     ),
 ];
@@ -82,6 +87,7 @@ impl Categorie {
             Categorie::Images => "Pictures",
             Categorie::Documents => "Documents",
             Categorie::Archives => "Archives",
+            Categorie::ImagesDisque => "Disk images",
             Categorie::Programmes => "Programs",
             Categorie::Autres => "Other",
         }
@@ -159,6 +165,20 @@ struct Entree {
     taille: u64,
 }
 
+/// Dossier d'une 1re extraction de `archive` (« paquet.zip » → « paquet », à côté) ; les
+/// suivantes vont dans « paquet (1) »…
+pub fn dossier_extrait(archive: &Path) -> PathBuf {
+    let nom = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let base = match nom.rsplit_once('.') {
+        Some((b, _)) if !b.is_empty() => b,
+        _ => "archive",
+    };
+    archive.parent().unwrap_or(Path::new(".")).join(base)
+}
+
 /// Extrait `archive` dans un dossier neuf à son nom, à côté (« nom (1) » s'il existe déjà) ;
 /// renvoie ce dossier. Tous les chemins sont vérifiés avant d'écrire ; liens ignorés (jamais
 /// créés) ; jamais d'écrasement (doublon dans l'archive → « nom (1).ext »). Arrêt ou erreur :
@@ -173,10 +193,10 @@ pub fn extraire(archive: &Path, suivi: &Suivi) -> Result<PathBuf, String> {
         return Err(ERR_RAR.into());
     }
     let parent = archive.parent().unwrap_or(Path::new("."));
-    let base = match nom.rsplit_once('.') {
-        Some((b, _)) if !b.is_empty() => b.to_string(),
-        _ => "archive".to_string(),
-    };
+    let base = dossier_extrait(archive)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     match fmt {
         Format::Zip => {
             let f = File::open(archive).map_err(|e| e.to_string())?;
@@ -387,7 +407,9 @@ mod tests {
         assert_eq!(categorie("note.pdf"), Categorie::Documents);
         assert_eq!(categorie("code.tar.gz"), Categorie::Archives);
         assert_eq!(categorie("setup.exe"), Categorie::Programmes);
-        assert_eq!(categorie("debian.iso"), Categorie::Programmes);
+        assert_eq!(categorie("debian.iso"), Categorie::ImagesDisque);
+        assert_eq!(categorie("disque.VHDX"), Categorie::ImagesDisque);
+        assert_eq!(categorie("mac.dmg"), Categorie::ImagesDisque);
         assert_eq!(categorie("README"), Categorie::Autres);
         assert_eq!(categorie(".bashrc"), Categorie::Autres);
         assert_eq!(categorie("x.inconnu"), Categorie::Autres);

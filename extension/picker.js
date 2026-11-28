@@ -15,9 +15,10 @@ const TYPES = {
   images: "jpg,jpeg,png,gif,webp,bmp,tif,tiff,svg,heic,heif,avif,ico,psd",
   archives: "zip,7z,rar,tar,gz,tgz,bz2,tbz2,xz,txz,zst,lz,cab",
   documents: "pdf,doc,docx,xls,xlsx,ppt,pptx,odt,ods,odp,rtf,txt,md,csv,epub,mobi,djvu",
-  programs: "exe,msi,msix,appx,apk,deb,rpm,appimage,dmg,pkg,iso,img,jar",
+  disks: "iso,img,vhd,vhdx,dmg",
+  programs: "exe,msi,msix,appx,apk,deb,rpm,appimage,pkg,jar",
 };
-const TYPE_KEYS = { all: "pickTypeAll", videos: "pickTypeVideos", music: "pickTypeMusic", images: "pickTypeImages", archives: "pickTypeArchives", documents: "pickTypeDocuments", programs: "pickTypePrograms" };
+const TYPE_KEYS = { all: "pickTypeAll", videos: "pickTypeVideos", music: "pickTypeMusic", images: "pickTypeImages", archives: "pickTypeArchives", documents: "pickTypeDocuments", disks: "pickTypeDisks", programs: "pickTypePrograms" };
 const typeOfExt = (ext) => Object.keys(TYPES).find((k) => TYPES[k].split(",").includes(ext)) ?? "";
 
 // Nom de fichier deviné : dernier morceau du chemin (magnet : dn=), sinon l'hôte
@@ -34,6 +35,30 @@ function nameOf(u) {
 function extOfName(name) {
   const dot = name.lastIndexOf(".");
   return dot > 0 ? name.slice(dot + 1).toLowerCase().slice(0, 8) : "";
+}
+
+// Adresse courte (hôte + dossier, + paramètres si demandé) : distingue les doublons de nom
+function placeOf(u, withQuery) {
+  try {
+    const x = new URL(u);
+    const s = x.host + x.pathname.slice(0, x.pathname.lastIndexOf("/") + 1) + (withQuery ? x.search : "");
+    return s.length > 48 ? "…" + s.slice(-47) : s;
+  } catch {
+    return u;
+  }
+}
+
+// Ligne secondaire de chaque lien : l'hôte, ou l'adresse courte si un autre lien a le même nom
+function places(list) {
+  const count = (key) => {
+    const m = new Map();
+    for (const l of list) m.set(key(l), (m.get(key(l)) || 0) + 1);
+    return m;
+  };
+  const dir = (l) => l.name + " " + placeOf(l.url, false);
+  const byName = count((l) => l.name);
+  const byDir = count(dir);
+  return list.map((l) => (byName.get(l.name) < 2 ? l.host : placeOf(l.url, byDir.get(dir(l)) > 1)));
 }
 
 // Champ extensions : « .zip, pdf » (fin du nom) ou motif « *.part*.rar » (* et ?)
@@ -127,7 +152,7 @@ function render() {
     const b = document.createElement("b");
     b.textContent = l.name;
     const small = document.createElement("small");
-    small.textContent = l.text && l.text !== l.name ? `${l.host} · ${l.text}` : l.host;
+    small.textContent = l.text && l.text !== l.name ? `${l.place} · ${l.text}` : l.place;
     name.append(b, small);
     const state = document.createElement("span");
     state.className = "state" + (l.state === "ok" ? " ok" : l.state ? " err" : "");
@@ -226,10 +251,12 @@ async function init() {
     const ext = l.url.startsWith("magnet:") ? "" : extOfName(name);
     const kind = typeOfExt(ext);
     const likely = l.media || l.dl || !!kind || exts.has(ext) || l.url.startsWith("magnet:");
-    // Images non cochées d'avance (icônes, logos…) : bouton Images puis Tout cocher
-    const checked = likely && kind !== "images";
+    // Non cochés d'avance : images (icônes, logos…) et liens d'un autre site que la page
+    const other = !l.url.startsWith("magnet:") && !!data.page && !sameSite(l.url, data.page);
+    const checked = likely && kind !== "images" && !other;
     return { ...l, name, host: l.url.startsWith("magnet:") ? "magnet" : hostOf(l.url), ext, type: kind, likely, checked, state: "" };
   });
+  places(links).forEach((p, i) => (links[i].place = p));
   if (!links.some((l) => l.likely)) $("showAll").checked = true;
   $("filter").addEventListener("input", render);
   $("exts").addEventListener("input", render);

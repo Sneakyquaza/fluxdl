@@ -130,6 +130,8 @@ pub struct WorkerStat {
     pub error: Option<String>,
     /// Retirée : l'hôte refuse les connexions en plus (403/429/page/plage ignorée).
     pub dropped: bool,
+    /// En attente d'un nouvel essai après une erreur (jusqu'aux premiers octets reçus).
+    pub attente: bool,
 }
 
 /// État en direct, lu par l'UI (`Control::snapshot`).
@@ -168,6 +170,17 @@ impl Live {
     /// Octets écrits sur le disque (reprise comprise).
     pub fn done(&self) -> u64 {
         self.segments.iter().map(|s| s.pos - s.start).sum()
+    }
+
+    /// Toutes les connexions encore au travail attendent un nouvel essai (coupure réseau,
+    /// serveur qui ne répond plus) : « Reconnexion… ».
+    pub fn reconnexion(&self) -> bool {
+        let mut actives = self
+            .workers
+            .iter()
+            .filter(|w| !w.dropped && w.segment.is_some())
+            .peekable();
+        actives.peek().is_some() && actives.all(|w| w.attente)
     }
 }
 
@@ -817,6 +830,7 @@ fn worker(sh: &Shared, w: usize) -> bool {
                     let mut l = sh.ctl.lock();
                     l.workers[w].retries += 1;
                     l.workers[w].error = Some(e.clone());
+                    l.workers[w].attente = true;
                 }
                 if echecs > sh.opts.max_retries || total > MAX_ECHECS {
                     // Rendre le morceau : une autre connexion pourra le prendre.
@@ -1009,6 +1023,7 @@ fn fetch(sh: &Shared, w: usize, i: usize) -> Result<(), FetchErr> {
             l.segments[i].pos = pos;
             l.received += k as u64;
             l.workers[w].bytes += k as u64;
+            l.workers[w].attente = false;
             pos >= l.segments[i].end || pos >= limite
         };
         // Limites de débit (globale, du téléchargement) : la plus longue attente, par petits

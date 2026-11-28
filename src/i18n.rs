@@ -46,6 +46,10 @@ const FR: &[(&str, &str)] = &[
     ("Keep downloading", "Continuer"),
     ("Cancel download", "Annuler le téléchargement"),
     ("Partial file not found.", "Fichier partiel introuvable."),
+    (
+        "Site session expired: send the link again from the browser.",
+        "Session du site expirée : renvoie le lien depuis le navigateur.",
+    ),
     ("Start over", "Recommencer"),
     (
         "Not enough free disk space for this file.",
@@ -702,6 +706,24 @@ const FR: &[(&str, &str)] = &[
     // Lot E : tri par type, extraction, empreinte.
     ("Music", "Musique"),
     ("Pictures", "Images"),
+    ("Disk images", "Images disque"),
+    ("Already extracted", "Déjà extraite"),
+    (
+        "This archive was already extracted. Extracting it again makes a new folder next to it: nothing is overwritten.",
+        "Cette archive a déjà été extraite. L'extraire à nouveau crée un nouveau dossier à côté : rien n'est écrasé.",
+    ),
+    ("Open the extracted folder", "Ouvrir le dossier extrait"),
+    ("Extract again", "Extraire à nouveau"),
+    ("Reconnecting…", "Reconnexion…"),
+    ("Duration:", "Durée :"),
+    ("Average speed:", "Vitesse moyenne :"),
+    ("Duration", "Durée"),
+    ("Average speed", "Vitesse moyenne"),
+    ("scroll to see them all", "défile pour toutes les voir"),
+    (
+        "Type a time (HH:MM) or use the slider.",
+        "Tape une heure (HH:MM) ou utilise le curseur.",
+    ),
     ("Programs", "Programmes"),
     ("Other", "Autres"),
     ("After download", "Après le téléchargement"),

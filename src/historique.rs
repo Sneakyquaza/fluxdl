@@ -211,6 +211,7 @@ mod tests {
             kind: Kind::Http,
             referrer: Some("https://site/page?jeton=REFERENT-SECRET".into()),
             cookies: Some("SID=COOKIE-SECRET".into()),
+            login: true,
             speed_limit_mb: 0.0,
         }
     }

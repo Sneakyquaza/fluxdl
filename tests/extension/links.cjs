@@ -33,8 +33,28 @@ function typeTableTests() {
   vm.createContext(ctx);
   const js = fs.readFileSync(path.join(SRC, "picker.js"), "utf8");
   vm.runInContext(js.slice(js.indexOf("const TYPES"), js.indexOf("const TYPE_KEYS")) + "\nthis.TYPES = TYPES;", ctx);
-  const names = { Videos: "videos", Musique: "music", Images: "images", Archives: "archives", Documents: "documents", Programmes: "programs" };
+  const names = { Videos: "videos", Musique: "music", Images: "images", Archives: "archives", Documents: "documents", ImagesDisque: "disks", Programmes: "programs" };
   for (const [rsName, jsName] of Object.entries(names)) check(`types : ${jsName} = apres.rs`, ctx.TYPES[jsName] === app[rsName], `${ctx.TYPES[jsName]} / ${app[rsName]}`);
+}
+
+// ---- Doublons de nom dans la page de choix : adresse courte au lieu de l'hôte ----
+function placesTests() {
+  const ctx = { globalThis: {}, chrome: {}, URL };
+  vm.createContext(ctx);
+  const js = fs.readFileSync(path.join(SRC, "picker.js"), "utf8");
+  vm.runInContext(js.slice(js.indexOf("function placeOf"), js.indexOf("// Champ extensions")) + "\nthis.places = places;", ctx);
+  const l = (url, name, host) => ({ url, name, host });
+  const got = ctx.places([
+    l("https://a.fr/x/logo.png", "logo.png", "a.fr"),
+    l("https://cdn.a.fr/y/logo.png", "logo.png", "cdn.a.fr"),
+    l("https://a.fr/d/f.zip?v=1", "f.zip", "a.fr"),
+    l("https://a.fr/d/f.zip?v=2", "f.zip", "a.fr"),
+    l("https://a.fr/seul.pdf", "seul.pdf", "a.fr"),
+    l("https://a.fr/" + "tres-long-dossier/".repeat(4) + "g.iso", "g.iso", "a.fr"),
+    l("https://b.fr/g.iso", "g.iso", "b.fr"),
+  ]);
+  const want = ["a.fr/x/", "cdn.a.fr/y/", "a.fr/d/?v=1", "a.fr/d/?v=2", "a.fr", got[5], "b.fr/"];
+  check("choix : doublons de nom distingués", JSON.stringify(got) === JSON.stringify(want) && got[5].startsWith("…") && got[5].length === 48, JSON.stringify(got));
 }
 
 // ---- Règle « même site » de common.js (référent et cookies d'un lien) ----
@@ -139,6 +159,7 @@ function fakeSite() {
 
 (async () => {
   typeTableTests();
+  placesTests();
   sameSiteTests();
   const ext = testBuild();
   const app = fakeApp();
@@ -215,26 +236,28 @@ function fakeSite() {
   const count = () => pk.locator("#count").textContent();
   // Fichiers seulement par défaut (pages web cachées), images non cochées d'avance
   check("choix : 20 fichiers montrés (pages cachées)", (await rows()) === 20, String(await rows()));
-  check("choix : images non cochées d'avance", (await checkedRows()) === 18, String(await checkedRows()));
-  check("choix : compteur", (await count()) === "18 coché(s) sur 20 affiché(s)", await count());
-  check("choix : bouton « Télécharger 18 fichiers »", (await pk.locator("#send").textContent()) === "Télécharger 18 fichiers");
+  check("choix : images et autre site non cochés d'avance", (await checkedRows()) === 17, String(await checkedRows()));
+  const iso = pk.locator("#list li", { hasText: "autre-site.iso" }).locator("input");
+  check("choix : lien d'un autre site décoché", !(await iso.isChecked()));
+  check("choix : compteur", (await count()) === "17 coché(s) sur 20 affiché(s)", await count());
+  check("choix : bouton « Télécharger 17 fichiers »", (await pk.locator("#send").textContent()) === "Télécharger 17 fichiers");
   const first = await pk.locator("#list li").first().textContent();
   check("choix : nom deviné + domaine", first.includes("setup-1.2.exe") && first.includes("localhost"), first);
   await pk.screenshot({ path: path.join(CAP, "lotF_picker_fr.png"), fullPage: true });
 
   const typeBtn = (k) => pk.locator(`#types button[data-type="${k}"]`);
   const counts = {};
-  for (const k of ["videos", "music", "images", "archives", "documents", "programs"]) {
+  for (const k of ["videos", "music", "images", "archives", "documents", "disks", "programs"]) {
     await typeBtn(k).click();
     counts[k] = await rows();
   }
-  check("filtre type : vidéos 3, musique 3, images 2, archives 5, documents 2, programmes 4",
-    JSON.stringify(counts) === JSON.stringify({ videos: 3, music: 3, images: 2, archives: 5, documents: 2, programs: 4 }), JSON.stringify(counts));
+  check("filtre type : vidéos 3, musique 3, images 2, archives 5, documents 2, images disque 2, programmes 2",
+    JSON.stringify(counts) === JSON.stringify({ videos: 3, music: 3, images: 2, archives: 5, documents: 2, disks: 2, programs: 2 }), JSON.stringify(counts));
   await typeBtn("images").click();
   await pk.locator("#all").click();
   check("Tout cocher : sur les visibles seulement", (await count()) === "2 coché(s) sur 2 affiché(s)", await count());
   await typeBtn("all").click();
-  check("Tout cocher n'a pas touché les autres", (await count()) === "20 coché(s) sur 20 affiché(s)", await count());
+  check("Tout cocher n'a pas touché les autres", (await count()) === "19 coché(s) sur 20 affiché(s)", await count());
   await pk.locator("#exts").fill(".zip, pdf");
   check("filtre extension « .zip, pdf »", (await rows()) === 2, String(await rows()));
   await pk.locator("#exts").fill("*.part*.rar");

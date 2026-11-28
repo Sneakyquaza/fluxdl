@@ -238,6 +238,8 @@ enum Modale {
     Lot(Vec<Demande>),
     /// « Vider l'historique ? » (les fichiers restent).
     ViderHistorique,
+    /// Archive déjà extraite (dossier encore là) : l'ouvrir, ou extraire à nouveau.
+    DejaExtrait { id: u64, dossier: String },
     /// Tout est fini : veille ou arrêt du PC dans 60 s (depuis `depuis`, horloge de l'appli),
     /// sauf « Annuler ».
     FinCompte { eteindre: bool, depuis: f64 },
@@ -552,7 +554,7 @@ impl App {
         &mut self,
         url: String,
         referrer: Option<String>,
-        cookies: Option<String>,
+        mut cookies: Option<String>,
         local: bool,
     ) -> Statut {
         let url = url.trim().to_string();
@@ -588,6 +590,12 @@ impl App {
         {
             let st = match e.status {
                 Status::Done => Statut::DejaFini,
+                // Session perdue au redémarrage : le lien renvoyé rapporte ses cookies → reprise.
+                Status::Failed(ref m) if m == store::ERR_SESSION && cookies.is_some() => {
+                    e.cookies = cookies.take();
+                    e.status = Status::Queued;
+                    Statut::DejaActif
+                }
                 Status::Failed(_) => Statut::Refuse,
                 Status::Paused => {
                     e.status = Status::Queued;
@@ -603,6 +611,7 @@ impl App {
         let e = self.nouvelle(url, Kind::Http);
         e.sha256 = (!sha.is_empty()).then_some(sha);
         e.referrer = referrer;
+        e.login = cookies.is_some();
         e.cookies = cookies;
         Statut::Ajoute
     }
@@ -666,6 +675,7 @@ impl App {
             kind,
             referrer: None,
             cookies: None,
+            login: false,
             speed_limit_mb: 0.0,
         });
         self.selected = Some(self.next_id);
@@ -683,23 +693,35 @@ impl App {
     }
 
     /// Dossier d'un nouveau téléchargement de cette catégorie : celui de la catégorie si le tri
-    /// par type est actif, sinon le dossier par défaut.
-    fn dossier_tri(&self, c: Categorie) -> String {
+    /// par type est actif (son nom est alors figé), sinon le dossier par défaut.
+    fn dossier_tri(&mut self, c: Categorie) -> String {
         if !self.settings.sort_by_type {
             return self.settings.folder.clone();
         }
+        self.figer_tri(c, t(self.settings.lang, c.nom()));
         self.dossier_categorie(c)
     }
 
-    /// Dossier choisi pour la catégorie, sinon `<dossier par défaut>/<catégorie traduite>`.
-    fn dossier_categorie(&self, c: Categorie) -> String {
-        match self.settings.sort_folders.get(&c).map(|d| d.trim()) {
-            Some(d) if !d.is_empty() => d.to_string(),
-            _ => Path::new(&self.settings.folder)
-                .join(t(self.settings.lang, c.nom()))
-                .to_string_lossy()
-                .into_owned(),
+    /// Dossier de catégorie utilisé pour la 1re fois : son nom (traduit) est gardé dans
+    /// `sort_folders` (changer de langue ne le renomme plus ; relatif au dossier par défaut).
+    fn figer_tri(&mut self, c: Categorie, nom: &str) {
+        let d = self.settings.sort_folders.entry(c).or_default();
+        if d.trim().is_empty() {
+            *d = nom.to_string();
         }
+    }
+
+    /// Dossier choisi pour la catégorie (relatif : dans le dossier par défaut), sinon
+    /// `<dossier par défaut>/<catégorie traduite>`.
+    fn dossier_categorie(&self, c: Categorie) -> String {
+        let d = match self.settings.sort_folders.get(&c).map(|d| d.trim()) {
+            Some(d) if !d.is_empty() => d,
+            _ => t(self.settings.lang, c.nom()),
+        };
+        Path::new(&self.settings.folder)
+            .join(d)
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// Vidéo : formats lus par yt-dlp ; outils manquants → accord (Windows) ou message.
@@ -982,6 +1004,10 @@ impl App {
             ctl.clone(),
         );
         let h = match e.kind.clone() {
+            // Cookies en mémoire seulement : après un redémarrage, il faut renvoyer le lien.
+            Kind::Http if e.login && e.cookies.is_none() => {
+                std::thread::spawn(|| Err(store::ERR_SESSION.to_string()))
+            }
             Kind::Http => {
                 let mut headers = Vec::new();
                 if let Some(r) = &e.referrer {
@@ -1019,12 +1045,24 @@ impl App {
             } => {
                 let o = self.outils.clone();
                 let n = e.connections;
+                // Nom choisi au 1er lancement puis gardé (`e.name`) : la reprise écrit le même
+                // fichier ; commencée avant 0.2.12 sans nom connu : ancien « titre [id] ».
+                let nom = match (&name, e.done > 0) {
+                    (Some(n), _) => video::NomVideo::Choisi(
+                        Path::new(n)
+                            .file_stem()
+                            .map_or(n.clone(), |s| s.to_string_lossy().into_owned()),
+                    ),
+                    (None, true) => video::NomVideo::AvecId,
+                    (None, false) => video::NomVideo::AChoisir,
+                };
                 let tache = video::Tache {
                     qualite: quality,
                     estimation: estimate,
                     section,
                     debut: from_start,
                     sortie: options,
+                    nom,
                 };
                 let jarre = self.jarres.get(&url).cloned();
                 std::thread::spawn(move || {
@@ -1066,6 +1104,7 @@ impl App {
         let mut page = None;
         let mut fini = false;
         let mut a_extraire = Vec::new();
+        let mut a_figer = Vec::new();
         if let Some((id, v)) = self.limite_choisie.take() {
             if let Some(e) = self.entries.iter_mut().find(|e| e.id == id) {
                 e.speed_limit_mb = v;
@@ -1087,6 +1126,10 @@ impl App {
             }
             if let Some(d) = &l.dir {
                 e.dir = d.to_string_lossy().into_owned();
+                // Dossier de tri créé par le moteur : son nom est figé.
+                if let (Some(n), Some(k)) = (&e.name, d.file_name()) {
+                    a_figer.push((apres::categorie(n), k.to_string_lossy().into_owned()));
+                }
             }
             e.size = l.size.or(e.size);
             e.done = l.done();
@@ -1194,6 +1237,9 @@ impl App {
                         && !matches!(e.status, Status::Done | Status::Canceled)
                 })
         });
+        for (c, nom) in a_figer {
+            self.figer_tri(c, &nom);
+        }
         for id in a_extraire {
             self.lancer_outil(id, Outil::Extraire);
         }
@@ -1286,9 +1332,25 @@ impl App {
         if let Some((id, o)) = self.outil_demande.take() {
             match self.taches.get(&(id, o)) {
                 Some(t) => t.suivi.stop.store(true, Ordering::Relaxed),
-                None => self.lancer_outil(id, o),
+                None => match self.deja_extrait(id).filter(|_| o == Outil::Extraire) {
+                    Some(dossier) => self.modale = Some(Modale::DejaExtrait { id, dossier }),
+                    None => self.lancer_outil(id, o),
+                },
             }
         }
+    }
+
+    /// Dossier d'une extraction précédente encore présent : celui du résultat affiché, sinon
+    /// celui d'une 1re extraction (« paquet » à côté de « paquet.zip »).
+    fn deja_extrait(&self, id: u64) -> Option<String> {
+        if let Some(Ok(d)) = self.resultats.get(&(id, Outil::Extraire)) {
+            if Path::new(d).is_dir() {
+                return Some(d.clone());
+            }
+        }
+        let e = self.entries.iter().find(|e| e.id == id)?;
+        let d = apres::dossier_extrait(&Path::new(&e.dir).join(e.name.as_ref()?));
+        d.is_dir().then(|| d.to_string_lossy().into_owned())
     }
 
     /// Fenêtre qui attend un résultat (fil, délai) : il faut repasser de temps en temps.
@@ -1402,6 +1464,11 @@ impl App {
                     (avant, cur, depuis) = (cur, (cur + 1) % ASTUCES.len(), self.now);
                 }
                 let a = ((self.now - depuis) / FONDU_S).clamp(0.0, 1.0) as f32;
+                // Bulle de l'extension à sa place : la carte garde sa taille, sans être peinte.
+                let opacite = ui.opacity();
+                if self.bulle_extension_visible() {
+                    ui.set_opacity(0.0);
+                }
                 let fond = ui.painter().add(egui::Shape::Noop);
                 let cadre = egui::Frame::NONE
                     .inner_margin(Margin::same(14))
@@ -1490,6 +1557,7 @@ impl App {
                             .request_repaint_after(Duration::from_secs_f64(ASTUCE_S - reste));
                     }
                 }
+                ui.set_opacity(opacite);
                 ui.add_space(14.0);
                 ui.label(
                     egui::RichText::new(format!(
@@ -2486,14 +2554,15 @@ impl App {
                     (Icone::Dossier, "Open folder", Act::Folder),
                     (Icone::Fermer, "Cancel", Act::Cancel),
                 ],
-                // Réservée aux abonnés : pas de « Réessayer » (rien ne changerait).
-                Status::Failed(m) if m == video::ERR_ABONNES => &[
+                // Réservée aux abonnés : pas de « Réessayer » (rien ne changerait) ; session du
+                // site perdue : le lien ouvert dans le navigateur revient avec ses cookies.
+                Status::Failed(m) if m == video::ERR_ABONNES || m == store::ERR_SESSION => &[
                     (Icone::Lien, "Open in browser", Act::Navigateur),
                     (Icone::Fermer, "Remove from list", Act::Remove),
                 ],
                 Status::Failed(m) if m == engine::ERR_PAGE => &[
                     (Icone::Lien, "Open in browser", Act::Navigateur),
-                    (Icone::Lecture, "Try as video", Act::Video),
+                    (Icone::Film, "Try as video", Act::Video),
                     (Icone::Fermer, "Remove from list", Act::Remove),
                 ],
                 // Échec : « Réessayer » (reprend le `.part` s'il est là, comme Reprendre).
@@ -2636,6 +2705,15 @@ impl App {
         }
         match &e.status {
             Status::Queued => (t(l, "Queued"), TEXTE2),
+            // Toutes les connexions en erreur réseau, en attente d'un nouvel essai.
+            Status::Running
+                if self
+                    .jobs
+                    .get(&e.id)
+                    .is_some_and(|j| j.ctl.lock().reconnexion()) =>
+            {
+                (t(l, "Reconnecting…"), ATTENTION)
+            }
             Status::Running => (t(l, "Downloading"), ACCENT),
             Status::Paused => (t(l, "Paused"), ATTENTION),
             Status::Done => (t(l, "Completed"), SUCCES),
@@ -2916,6 +2994,12 @@ impl App {
                 );
             }
         }
+        // Fini : durée et vitesse moyenne de la dernière passe (notées dans l'historique).
+        let bilan = self
+            .historique
+            .iter()
+            .find(|h| h.entree.id == e.id)
+            .filter(|h| e.status == Status::Done && h.duree > 0);
         let Some(j) = self.jobs.get(&e.id) else {
             ui.add_space(28.0);
             ui.label(
@@ -2931,6 +3015,13 @@ impl App {
                 .font(regulier(13.5))
                 .color(TEXTE2),
             );
+            if let Some(h) = bilan {
+                let mut txt = format!("{} {}", t(l, "Duration:"), duree(h.duree as f64));
+                if let Some(v) = h.vitesse() {
+                    txt += &format!(" · {} {}/s", t(l, "Average speed:"), octets(v));
+                }
+                ui.label(egui::RichText::new(txt).font(regulier(13.5)).color(TEXTE2));
+            }
             return;
         };
         let lv = j.ctl.snapshot();
@@ -3000,18 +3091,25 @@ impl App {
             (Some(s), true) => duree((s - fait.min(s)) as f64 / j.speed),
             _ => "—".into(),
         };
+        let moyenne = bilan.and_then(|h| h.vitesse()).map(octets_parts);
         let stats = [
-            (
-                t(l, "Speed"),
-                if en_cours { vn } else { "—".into() },
-                if en_cours {
-                    format!("{vu}/s")
-                } else {
-                    String::new()
-                },
-            ),
+            match moyenne {
+                Some((n, u)) => (t(l, "Average speed"), n, format!("{u}/s")),
+                None => (
+                    t(l, "Speed"),
+                    if en_cours { vn } else { "—".into() },
+                    if en_cours {
+                        format!("{vu}/s")
+                    } else {
+                        String::new()
+                    },
+                ),
+            },
             (t(l, "Progress"), pc, sur),
-            (t(l, "Time left"), eta, String::new()),
+            match bilan {
+                Some(h) => (t(l, "Duration"), duree(h.duree as f64), String::new()),
+                None => (t(l, "Time left"), eta, String::new()),
+            },
         ];
         // Colonnes à la mesure de leur contenu : l'avancement porte « sur 5.80 GB ».
         let parts = [0.0, 0.33, 0.76, 1.0];
@@ -3087,7 +3185,10 @@ impl App {
         );
         ui.add_space(6.0);
         let reste = (ui.available_height() - 136.0).max(90.0);
-        egui::ScrollArea::vertical()
+        // Plus de connexions que la place : barre de défilement toujours visible et « +N » en
+        // dessous (celles qui restent plus bas).
+        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+        let sortie = egui::ScrollArea::vertical()
             .id_salt("connexions")
             .max_height(reste)
             .auto_shrink([false, true])
@@ -3105,6 +3206,19 @@ impl App {
                     (t(l, "retries, last error:"), t(l, "Closed: the host refuses this extra connection.")),
                 )
             });
+        let plus = connexions_cachees(
+            n,
+            sortie.content_size.y,
+            sortie.state.clamped_offset().y,
+            sortie.inner_rect.height(),
+        );
+        if plus > 0 {
+            ui.label(
+                egui::RichText::new(format!("+{plus} ▾ {}", t(l, "scroll to see them all")))
+                    .font(regulier(12.0))
+                    .color(TEXTE3),
+            );
+        }
         ui.add_space(20.0);
         self.detail_courbe(ui, e, j);
     }
@@ -3164,7 +3278,7 @@ impl App {
                 let (m, i) = if self.taches.contains_key(&(e.id, Outil::Sha)) {
                     (t(l, "Stop SHA-256"), Icone::Fermer)
                 } else {
-                    (t(l, "Compute SHA-256"), Icone::Comparatif)
+                    (t(l, "Compute SHA-256"), Icone::Empreinte)
                 };
                 if bouton_secondaire(ui, m, Some(i), vec2(176.0, 32.0)).clicked() {
                     demande(Outil::Sha);
@@ -3209,14 +3323,14 @@ impl App {
             Some(Ok(d)) => {
                 message(ui, &format!("{} {d}", t(l, "Extracted to:")), SUCCES);
                 ui.add_space(4.0);
-                if bouton_secondaire(
-                    ui,
-                    t(l, "Open folder"),
-                    Some(Icone::Dossier),
-                    vec2(150.0, 30.0),
-                )
-                .clicked()
-                {
+                let txt = t(l, "Open the extracted folder");
+                let bw = ui
+                    .painter()
+                    .layout_no_wrap(txt.into(), demi(13.5), TEXTE)
+                    .size()
+                    .x
+                    + 64.0;
+                if bouton_secondaire(ui, txt, Some(Icone::Dossier), vec2(bw, 30.0)).clicked() {
                     open_folder(Path::new(d));
                 }
             }
@@ -3595,6 +3709,46 @@ impl App {
         defile
             .show(ui, |ui| {
                 ui.set_max_width(w);
+                // Langue en premier : on la cherche avant tout le reste.
+                carte(ui, Margin::symmetric(20, 6), |ui| {
+                    ui.set_width(ui.available_width());
+                    titre_section(ui, t(l, "Interface"));
+                    reglage(
+                        ui,
+                        t(l, "Language"),
+                        t(l, "Applies immediately."),
+                        |ui| {
+                            segmente(
+                                ui,
+                                &mut self.settings.lang,
+                                &[(Lang::En, "English"), (Lang::Fr, "Français")],
+                            );
+                        },
+                    );
+                    separateur(ui);
+                    reglage(
+                        ui,
+                        t(l, "Reduce animations"),
+                        t(l, "No fades or movements. Also on when Windows animations are turned off."),
+                        |ui| {
+                            interrupteur(ui, &mut self.settings.reduce_motion);
+                        },
+                    );
+                    separateur(ui);
+                    reglage(
+                        ui,
+                        t(l, "Guided tour"),
+                        t(l, "The cards shown at first launch: what fluxdl does, and setting it up."),
+                        |ui| {
+                            let txt = t(l, "Replay the tour");
+                            let w = ui.painter().layout_no_wrap(txt.into(), demi(13.5), TEXTE).size().x + 64.0;
+                            if bouton_secondaire(ui, txt, Some(Icone::Lecture), vec2(w, 36.0)).clicked() {
+                                self.revoir_visite();
+                            }
+                        },
+                    );
+                });
+                ui.add_space(20.0);
                 carte(ui, Margin::symmetric(20, 6), |ui| {
                     ui.set_width(ui.available_width());
                     titre_section(ui, t(l, "Downloads"));
@@ -3625,7 +3779,15 @@ impl App {
                                 self.picker = Some(choose_folder(&self.settings.folder));
                             }
                             let (r, _) = ui.allocate_exact_size(vec2(250.0, 36.0), Sense::hover());
-                            champ(ui, r, &mut self.settings.folder, "", None, regulier(13.0));
+                            // Hors saisie : la fin du chemin (le dossier), le chemin entier en infobulle.
+                            let cle = egui::Id::unique("dossier_saisi");
+                            let saisi = ui.data(|d| d.get_temp::<bool>(cle)).unwrap_or(false);
+                            let mut court = fin_de_chemin(&self.settings.folder, 30);
+                            let texte = if saisi { &mut self.settings.folder } else { &mut court };
+                            let rep = champ(ui, r, texte, "", None, regulier(13.0));
+                            let saisi = rep.has_focus();
+                            ui.data_mut(|d| d.insert_temp(cle, saisi));
+                            rep.on_hover_text(&self.settings.folder);
                         },
                     );
                     separateur(ui);
@@ -3669,44 +3831,6 @@ impl App {
                 self.reglages_plan(ui);
                 ui.add_space(20.0);
                 self.reglages_v2(ui);
-                carte(ui, Margin::symmetric(20, 6), |ui| {
-                    ui.set_width(ui.available_width());
-                    titre_section(ui, t(l, "Interface"));
-                    reglage(
-                        ui,
-                        t(l, "Language"),
-                        t(l, "Applies immediately."),
-                        |ui| {
-                            segmente(
-                                ui,
-                                &mut self.settings.lang,
-                                &[(Lang::En, "English"), (Lang::Fr, "Français")],
-                            );
-                        },
-                    );
-                    separateur(ui);
-                    reglage(
-                        ui,
-                        t(l, "Reduce animations"),
-                        t(l, "No fades or movements. Also on when Windows animations are turned off."),
-                        |ui| {
-                            interrupteur(ui, &mut self.settings.reduce_motion);
-                        },
-                    );
-                    separateur(ui);
-                    reglage(
-                        ui,
-                        t(l, "Guided tour"),
-                        t(l, "The cards shown at first launch: what fluxdl does, and setting it up."),
-                        |ui| {
-                            let txt = t(l, "Replay the tour");
-                            let w = ui.painter().layout_no_wrap(txt.into(), demi(13.5), TEXTE).size().x + 64.0;
-                            if bouton_secondaire(ui, txt, Some(Icone::Lecture), vec2(w, 36.0)).clicked() {
-                                self.revoir_visite();
-                            }
-                        },
-                    );
-                });
                 ui.add_space(20.0);
                 carte(ui, Margin::symmetric(20, 6), |ui| {
                     ui.set_width(ui.available_width());
@@ -3832,7 +3956,24 @@ impl App {
             }
             if let Some(m) = v {
                 ui.add_space(8.0);
-                boite_valeur(ui, &plan::hhmm(*m), 64.0);
+                // Saisie au clavier (HH:MM), validée en quittant le champ ou par Entrée ;
+                // invalide → valeur d'avant.
+                let (r, _) = ui.allocate_exact_size(vec2(70.0, 30.0), Sense::hover());
+                let cle = egui::Id::unique(("heure", defaut));
+                let mut s = ui
+                    .data(|d| d.get_temp::<String>(cle))
+                    .unwrap_or_else(|| plan::hhmm(*m));
+                let rep = champ(ui, r, &mut s, "HH:MM", None, demi(13.0));
+                if rep.lost_focus() {
+                    if let Some(n) = plan::lire_hhmm(&s).filter(|n| n != m) {
+                        *m = n;
+                        change = true;
+                    }
+                    ui.data_mut(|d| d.remove::<String>(cle));
+                } else if rep.has_focus() {
+                    ui.data_mut(|d| d.insert_temp(cle, s));
+                }
+                rep.on_hover_text(t(l, "Type a time (HH:MM) or use the slider."));
                 let mut f = *m as f64;
                 if curseur(ui, &mut f, (0.0, 1435.0), false, 5.0, 200.0).changed() {
                     *m = ((f / 5.0).round() * 5.0) as u16;
@@ -3918,7 +4059,7 @@ impl App {
         let f = *frame;
         let dir = dir.clone();
         // Assez d'images entre le changement de vue et la capture pour finir les animations.
-        let vues: [(Tab, Lang, &str); 54] = [
+        let vues: [(Tab, Lang, &str); 64] = [
             (Tab::Downloads, Lang::En, "downloads"),
             (Tab::Benchmark, Lang::En, "benchmark"),
             (Tab::Settings, Lang::En, "settings"),
@@ -3973,6 +4114,16 @@ impl App {
             (Tab::Downloads, Lang::Fr, "tour_2_900x600_fr"),
             (Tab::Downloads, Lang::Fr, "tour_0_900x600_fr"),
             (Tab::Downloads, Lang::En, "tour_0_900x600_en"),
+            (Tab::Settings, Lang::Fr, "lotJ_settings_fr"),
+            (Tab::Settings, Lang::En, "lotJ_settings_en"),
+            (Tab::Settings, Lang::Fr, "lotJ_plan_fr"),
+            (Tab::Downloads, Lang::Fr, "lotJ_detail_done_fr"),
+            (Tab::Downloads, Lang::En, "lotJ_detail_done_en"),
+            (Tab::Downloads, Lang::Fr, "lotJ_extract_again_fr"),
+            (Tab::Downloads, Lang::Fr, "lotJ_reconnect_fr"),
+            (Tab::Downloads, Lang::Fr, "lotJ_connections_fr"),
+            (Tab::Settings, Lang::Fr, "lotJ_bubble_settings_fr"),
+            (Tab::History, Lang::Fr, "lotJ_history_fr"),
         ];
         for (i, (tab, lang, nom)) in vues.into_iter().enumerate() {
             let k = 30 * (i as u32 + 1);
@@ -3982,6 +4133,9 @@ impl App {
                 self.demo_vue(nom);
                 if nom.starts_with("narrow") {
                     ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(900.0, 600.0)));
+                }
+                if nom == "lotJ_settings_fr" {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(1180.0, 760.0)));
                 }
             }
             if f == k {
@@ -3998,7 +4152,8 @@ impl App {
     fn demo_vue(&mut self, nom: &str) {
         self.modale = None;
         self.defile = None;
-        self.settings.extension_asked = nom != "extension_bubble_fr";
+        self.settings.extension_asked =
+            !matches!(nom, "extension_bubble_fr" | "lotJ_bubble_settings_fr");
         self.maj.mettre(maj::Etat::Rien);
         self.selected = Some(1);
         self.plan_arme = nom == "lotD_downloads_fr";
@@ -4249,7 +4404,38 @@ impl App {
                     }
                 }
             }
-            "lotE_detail_fr" | "lotE_progress_en" => {
+            "lotJ_settings_fr" | "lotJ_settings_en" | "lotJ_bubble_settings_fr" => {
+                self.settings.folder = "/home/camille/Documents/Téléchargements/dl".into();
+                self.defile = Some(0.0);
+            }
+            "lotJ_plan_fr" => {
+                self.settings.plan_start = Some(450);
+                self.vers_plan = true;
+            }
+            "lotJ_extract_again_fr" => {
+                self.selected = Some(2);
+                self.modale = Some(Modale::DejaExtrait {
+                    id: 2,
+                    dossier: Path::new(&self.settings.folder)
+                        .join("blender-4.2.3-windows-x64")
+                        .to_string_lossy()
+                        .into_owned(),
+                });
+            }
+            // Coupure réseau : toutes les connexions attendent un nouvel essai ; une page web
+            // (« Essayer comme vidéo », pellicule) plus bas.
+            "lotJ_reconnect_fr" => {
+                if let Some(j) = self.jobs.get(&1) {
+                    for w in j.ctl.lock().workers.iter_mut() {
+                        w.attente = true;
+                        w.error = Some("timeout".into());
+                    }
+                }
+                if let Some(e) = self.entries.iter_mut().find(|e| e.id == 4) {
+                    e.status = Status::Failed(engine::ERR_PAGE.into());
+                }
+            }
+            "lotE_detail_fr" | "lotE_progress_en" | "lotJ_detail_done_fr" | "lotJ_detail_done_en" => {
                 // Archive finie présente sur le disque (boutons montrés seulement si elle existe).
                 let d = std::env::temp_dir().join("fluxdl-capture-lotE");
                 let _ = std::fs::create_dir_all(&d);
@@ -4262,6 +4448,25 @@ impl App {
                 self.taches.clear();
                 self.resultats.clear();
                 let h = "3f1c2a9e0b7d4e8f6a5c1b2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f";
+                // Fini : durée et vitesse moyenne (sans données en direct, puis avec).
+                // Fini pendant la session : connexions et courbe de la démo, ramenées à 381 Mo.
+                if let Some(j1) = self.jobs.get(&1).filter(|_| nom == "lotJ_detail_done_en") {
+                    let t = 381_000_000u64;
+                    let mut lv = j1.ctl.snapshot();
+                    let k = t as f64 / lv.size.unwrap_or(t).max(1) as f64;
+                    for g in &mut lv.segments {
+                        (g.start, g.end) = ((g.start as f64 * k) as u64, (g.end as f64 * k) as u64);
+                        (g.pos, g.worker) = (g.end, None);
+                    }
+                    lv.workers.iter_mut().for_each(|w| w.segment = None);
+                    lv.size = Some(t);
+                    let mut j = Job::new(Arc::new(Control::with_live(lv)), None);
+                    j.history = j1.history.clone();
+                    self.jobs.insert(2, j);
+                }
+                if nom.starts_with("lotJ") {
+                    return;
+                }
                 if nom == "lotE_detail_fr" {
                     let x = d.join("blender-4.2.3-windows-x64");
                     self.resultats
@@ -4390,6 +4595,7 @@ impl App {
             kind: Kind::Http,
             referrer: None,
             cookies: None,
+            login: false,
             speed_limit_mb: 0.0,
         };
         self.entries = vec![
@@ -4563,6 +4769,14 @@ impl App {
                 "chanson.mp3",
                 "https://musique.exemple.org/chanson.mp3",
             ),
+            (
+                105,
+                Status::Done,
+                3 * mo,
+                1,
+                "photo-vacances.jpg",
+                "https://photos.exemple.org/photo-vacances.jpg",
+            ),
         ];
         for (k, (id, st, recu, duree, nom, url)) in hist.drain(..).enumerate() {
             let mut e = self
@@ -4581,7 +4795,7 @@ impl App {
                 None,
             );
         }
-        self.next_id = 105;
+        self.next_id = 106;
     }
 }
 
@@ -5048,10 +5262,38 @@ fn video_ou_son(q: video::Qualite) -> Categorie {
 
 fn type_de(e: &Entry, nom: &str) -> TypeFichier {
     match e.kind {
+        Kind::Video { quality, .. } if quality.audio() => TypeFichier::Son,
         Kind::Video { .. } => TypeFichier::Video,
         Kind::Torrent { .. } => TypeFichier::Torrent,
         Kind::Http => TypeFichier::de(nom),
     }
+}
+
+/// Lignes de connexions encore sous la partie visible de la liste (0 si tout est visible).
+fn connexions_cachees(n: usize, contenu: f32, decalage: f32, visible: f32) -> usize {
+    if n == 0 || contenu <= visible + 0.5 {
+        return 0;
+    }
+    let ligne = contenu / n as f32;
+    ((contenu - decalage - visible) / ligne).ceil().max(0.0) as usize
+}
+
+/// Fin d'un chemin trop long pour son champ : « …/Téléchargements/dl » (dossiers entiers,
+/// au plus `max` caractères, le dernier toujours gardé).
+fn fin_de_chemin(chemin: &str, max: usize) -> String {
+    if chemin.chars().count() <= max {
+        return chemin.to_string();
+    }
+    let sep = if chemin.contains('\\') { '\\' } else { '/' };
+    let mut fin = String::new();
+    for p in chemin.rsplit(['/', '\\']).filter(|p| !p.is_empty()) {
+        let n = fin.chars().count() + p.chars().count() + 1;
+        if !fin.is_empty() && n > max - 1 {
+            break;
+        }
+        fin = format!("{sep}{p}{fin}");
+    }
+    format!("…{fin}")
 }
 
 /// Secondes Unix.
@@ -5518,6 +5760,143 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Lot J (26, 27, 29) : « Reconnexion… » seulement quand toutes les connexions au travail
+    /// attendent un nouvel essai ; lignes de connexions cachées sous la liste ; fin du chemin.
+    #[test]
+    fn reconnexion_connexions_chemin() {
+        let w = |segment: Option<usize>, attente, dropped| engine::WorkerStat {
+            segment,
+            attente,
+            dropped,
+            ..Default::default()
+        };
+        let l = |workers| Live {
+            workers,
+            ..Default::default()
+        };
+        assert!(!l(vec![]).reconnexion());
+        assert!(l(vec![w(Some(0), true, false), w(Some(1), true, false)]).reconnexion());
+        // Une connexion reçoit encore : pas de reconnexion ; finie ou retirée : ne compte pas.
+        assert!(!l(vec![w(Some(0), true, false), w(Some(1), false, false)]).reconnexion());
+        assert!(l(vec![
+            w(Some(0), true, false),
+            w(None, false, false),
+            w(Some(2), false, true)
+        ])
+        .reconnexion());
+        assert_eq!(connexions_cachees(16, 288.0, 0.0, 162.0), 7);
+        assert_eq!(connexions_cachees(16, 288.0, 126.0, 162.0), 0);
+        assert_eq!(connexions_cachees(8, 144.0, 0.0, 162.0), 0);
+        assert_eq!(fin_de_chemin("/home/a/dl", 30), "/home/a/dl");
+        assert_eq!(
+            fin_de_chemin("/home/camille/Documents/Téléchargements/dl", 30),
+            "…/Documents/Téléchargements/dl"
+        );
+        assert_eq!(
+            fin_de_chemin(r"C:\Users\Camille\Téléchargements\Un dossier très long", 30),
+            r"…\Un dossier très long"
+        );
+        assert_eq!(
+            fin_de_chemin(&format!("/{}", "x".repeat(40)), 30),
+            format!("…/{}", "x".repeat(40))
+        );
+    }
+
+    /// Lot J (23) : « Extraire » sur une archive dont le dossier d'extraction est encore là →
+    /// fenêtre (ouvrir / extraire à nouveau / annuler) au lieu d'un « paquet (1) » d'office.
+    #[test]
+    fn deuxieme_extraction_demande() {
+        let d = std::env::temp_dir().join(format!("fluxdl-test-extrait-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Some(d.join("cap")), None);
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+        app.capture = None;
+        app.entries.clear();
+        app.settings.folder = d.display().to_string();
+        std::fs::write(d.join("paquet.zip"), b"pas un zip").unwrap();
+        let e = app.nouvelle("https://a.b/paquet.zip".into(), Kind::Http);
+        e.name = Some("paquet.zip".into());
+        e.status = Status::Done;
+        let id = e.id;
+        std::fs::create_dir_all(d.join("paquet")).unwrap();
+        app.outil_demande.set(Some((id, Outil::Extraire)));
+        app.suivre_outils();
+        let dossier = d.join("paquet").to_string_lossy().into_owned();
+        assert!(
+            matches!(&app.modale, Some(Modale::DejaExtrait { id: i, dossier: x }) if *i == id && *x == dossier)
+        );
+        assert!(!app.taches.contains_key(&(id, Outil::Extraire)));
+        // Le SHA-256 ne demande rien ; sans dossier extrait, l'extraction part tout de suite.
+        app.modale = None;
+        app.outil_demande.set(Some((id, Outil::Sha)));
+        app.suivre_outils();
+        assert!(app.modale.is_none() && app.taches.contains_key(&(id, Outil::Sha)));
+        std::fs::remove_dir(d.join("paquet")).unwrap();
+        app.outil_demande.set(Some((id, Outil::Extraire)));
+        app.suivre_outils();
+        assert!(app.modale.is_none() && app.taches.contains_key(&(id, Outil::Extraire)));
+        while !app.taches.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+            app.suivre_outils();
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Lot J (33) : cookies d'un fichier venu de l'extension jamais dans queue.json ; après un
+    /// redémarrage l'entrée échoue (`ERR_SESSION`) au lieu de partir sans ; le lien renvoyé par
+    /// le navigateur (avec ses cookies) la reprend.
+    #[test]
+    fn cookies_jamais_dans_la_file() {
+        let d = std::env::temp_dir().join(format!("fluxdl-test-cookies-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Some(d.join("cap")), None);
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+        app.capture = None;
+        app.entries.clear();
+        app.jobs.clear();
+        app.settings.folder = d.display().to_string();
+        let url = "https://a.b/s.zip".to_string();
+        let ref_ = Some("https://a.b/page".to_string());
+        let cookie = Some("SID=COOKIE-SECRET".to_string());
+        assert_eq!(
+            app.ajouter(url.clone(), ref_.clone(), cookie.clone(), false),
+            Statut::Ajoute
+        );
+        store::save_queue(&d, "q.json", &app.entries, &[]);
+        let json = std::fs::read_to_string(d.join("q.json")).unwrap();
+        assert!(!json.contains("COOKIE-SECRET") && !json.contains("\"cookies\""));
+        assert!(json.contains("\"login\": true") && json.contains("https://a.b/page"));
+        // Redémarrage : relue sans cookies → échec propre, pas de départ sans session.
+        let (relues, _) = store::load_queue(&d, "q.json");
+        assert!(relues[0].login && relues[0].cookies.is_none());
+        app.entries = relues;
+        app.start(0);
+        while !app
+            .jobs
+            .values()
+            .all(|j| j.handle.as_ref().is_none_or(|h| h.is_finished()))
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        app.schedule(1.0);
+        assert_eq!(
+            app.entries[0].status,
+            Status::Failed(store::ERR_SESSION.into())
+        );
+        // Sans cookies, rien ne change ; renvoyé depuis le navigateur : reprise.
+        assert_eq!(app.ajouter(url.clone(), None, None, false), Statut::Refuse);
+        assert_eq!(app.ajouter(url, ref_, cookie, false), Statut::DejaActif);
+        assert_eq!(app.entries[0].status, Status::Queued);
+        assert_eq!(app.entries[0].cookies.as_deref(), Some("SID=COOKIE-SECRET"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// 0.2.9 lot F : liens d'une page. Déjà en file écartés ; fichiers ajoutés tout de suite
     /// (jusqu'à `LOT_CONFIRMER`) ; magnet et page vidéo attendent leur fenêtre ; au-delà, UNE
     /// confirmation qui regroupe les lots suivants ; SHA-256 de la barre « coller » non repris.
@@ -5748,8 +6127,37 @@ mod tests {
             .clone();
         assert_eq!(dir, app.settings.folder);
         assert_eq!(app.dossier_tri(Categorie::Autres), dl("Autres"));
+        // Noms figés à la 1re utilisation : la langue ne les renomme plus ; les autres suivent
+        // encore la langue tant qu'ils n'ont pas servi.
         app.settings.lang = Lang::En;
+        assert_eq!(app.dossier_tri(Categorie::Autres), dl("Autres"));
+        assert_eq!(app.dossier_tri(Categorie::Videos), dl("Vidéos"));
         assert_eq!(app.dossier_tri(Categorie::Programmes), dl("Programs"));
+        assert_eq!(
+            app.dossier_tri(apres::categorie("debian.iso")),
+            dl("Disk images")
+        );
+        app.settings.lang = Lang::Fr;
+        assert_eq!(app.dossier_tri(Categorie::Programmes), dl("Programs"));
+        assert_eq!(app.dossier_categorie(Categorie::Archives), dl("Archives"));
+        assert_eq!(
+            app.dossier_categorie(Categorie::ImagesDisque),
+            dl("Disk images")
+        );
+        // Fichier HTTP trié par le moteur (`Live.dir`) : nom figé aussi.
+        let id = app.nouvelle("https://h/photo.jpg".into(), Kind::Http).id;
+        let ctl = Arc::new(Control::default());
+        {
+            let mut l = ctl.lock();
+            l.file_name = Some("photo.jpg".into());
+            l.dir = Some(PathBuf::from(dl("Images")));
+        }
+        app.jobs.insert(id, Job::new(ctl, None));
+        app.settings.lang = Lang::En;
+        app.schedule(1.0);
+        assert_eq!(app.dossier_categorie(Categorie::Images), dl("Images"));
+        app.jobs.clear();
+        app.entries.retain(|e| e.id != id);
         app.settings
             .sort_folders
             .insert(Categorie::Images, "/photos".into());
@@ -5782,7 +6190,7 @@ mod tests {
         assert_eq!(
             e.dir,
             d.join("dl")
-                .join("Videos")
+                .join("Vidéos")
                 .join("Ma liste")
                 .to_string_lossy()
         );

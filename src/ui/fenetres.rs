@@ -382,6 +382,55 @@ impl App {
                 }
                 return false;
             }
+            Modale::DejaExtrait { id, dossier } => {
+                titre_modale(ui, Icone::Dossier, t(l, "Already extracted"));
+                paragraphe(
+                    ui,
+                    t(
+                        l,
+                        "This archive was already extracted. Extracting it again makes a new folder next to it: nothing is overwritten.",
+                    ),
+                );
+                ui.add_space(4.0);
+                let g = ligne(ui, &dossier, regulier(12.0), TEXTE3, LARGEUR);
+                let (r, _) = ui.allocate_exact_size(g.size(), Sense::hover());
+                ui.painter().galley(r.min, g, TEXTE3);
+                // Ouvrir (défaut, Entrée) · Extraire à nouveau · Annuler (Échap, voile).
+                ui.add_space(16.0);
+                let (r, _) = ui.allocate_exact_size(vec2(LARGEUR, 38.0), Sense::hover());
+                let peintre = ui.painter().clone();
+                let largeur = |s: &str, marge: f32| {
+                    peintre.layout_no_wrap(s.into(), demi(13.5), TEXTE).size().x + marge
+                };
+                let ouvrir = t(l, "Open the extracted folder");
+                let w = largeur(ouvrir, 64.0);
+                let b = Rect::from_min_size(pos2(r.right() - w, r.top()), vec2(w, 38.0));
+                let entree = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if a_la_place(ui, b, |ui| {
+                    bouton_gel_ouvert(ui, ouvrir, Some(Icone::Dossier), b.size(), GEL_BLEU, true)
+                })
+                .clicked()
+                    || entree
+                {
+                    open_folder(Path::new(&dossier));
+                    return true;
+                }
+                let mut x = b.left() - 10.0;
+                for (nom, encore) in [(t(l, "Extract again"), true), (t(l, "Cancel"), false)] {
+                    let w = largeur(nom, 44.0);
+                    let b = Rect::from_min_size(pos2(x - w, r.top()), vec2(w, 38.0));
+                    if a_la_place(ui, b, |ui| bouton_secondaire(ui, nom, None, b.size())).clicked()
+                    {
+                        if encore {
+                            self.lancer_outil(id, Outil::Extraire);
+                        }
+                        return true;
+                    }
+                    x = b.left() - 10.0;
+                }
+                self.modale = Some(Modale::DejaExtrait { id, dossier });
+                return false;
+            }
             Modale::FinCompte { eteindre, depuis } => {
                 let reste = (COMPTE_FIN_S - (self.now - depuis)).max(0.0);
                 let (titre, quoi) = if eteindre {

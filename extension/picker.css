@@ -66,6 +66,7 @@ main { max-width: 760px; margin: 0 auto; }
 .list .ext.images { background: linear-gradient(180deg, rgba(255, 255, 255, 0.5) 0 50%, transparent 51%), linear-gradient(180deg, #3cc3b4, #17907f); }
 .list .ext.archives { background: linear-gradient(180deg, rgba(255, 255, 255, 0.5) 0 50%, transparent 51%), linear-gradient(180deg, #f0b14a, #d07f14); }
 .list .ext.programs { background: linear-gradient(180deg, rgba(255, 255, 255, 0.5) 0 50%, transparent 51%), linear-gradient(180deg, #5fd06a, #2f9a3a); }
+.list .ext.disks { background: linear-gradient(180deg, rgba(255, 255, 255, 0.5) 0 50%, transparent 51%), linear-gradient(180deg, #8fa3c4, #586a8f); }
 .list .name { min-width: 0; }
 .list .name b, .list .name small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .list .name small { color: var(--muted); }

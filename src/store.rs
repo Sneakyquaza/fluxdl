@@ -173,14 +173,21 @@ pub struct Entry {
     #[serde(default)]
     pub kind: Kind,
     /// Venus de l'extension : page d'origine et cookies (sites à connexion), renvoyés au serveur.
+    /// Les cookies restent en mémoire (jamais dans queue.json) ; `login` dit qu'il en fallait :
+    /// après un redémarrage, l'entrée échoue avec `ERR_SESSION` au lieu de partir sans.
     #[serde(default)]
     pub referrer: Option<String>,
-    #[serde(default)]
+    #[serde(skip)]
     pub cookies: Option<String>,
+    #[serde(default)]
+    pub login: bool,
     /// Limite propre à ce téléchargement en Mo/s (0 = aucune), en plus de la globale.
     #[serde(default)]
     pub speed_limit_mb: f32,
 }
+
+/// Cookies du site perdus au redémarrage (jamais écrits sur le disque) : renvoyer le lien.
+pub const ERR_SESSION: &str = "Site session expired: send the link again from the browser.";
 
 /// Erreur d'un téléchargement commencé dont le `.part` a disparu (effacé à la main).
 pub const ERR_PARTIEL: &str = "Partial file not found.";
@@ -395,6 +402,7 @@ mod tests {
             kind: Kind::Http,
             referrer: None,
             cookies: None,
+            login: false,
             speed_limit_mb: 0.0,
         };
         // .part effacé à la main : ni reprise ni fichier recréé.
