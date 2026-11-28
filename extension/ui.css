@@ -37,11 +37,12 @@ h1, h2 {
 h1 { font-size: 18px; }
 h2 { font-size: 14px; }
 
-/* Carte de verre */
+/* Carte de verre. Pas de backdrop-filter : sous Chromium (Windows, GPU) son calque de fond
+   flouté restait parfois dessiné à son ancienne place (grand rectangle bleu clair entre les cartes)
+   jusqu'au rafraîchissement ; le fond de la page est un dégradé doux, le flou n'y changeait rien. */
 .card {
   position: relative;
   background: var(--glass);
-  backdrop-filter: blur(10px);
   border: 1px solid var(--edge);
   border-radius: 10px;
   box-shadow:
