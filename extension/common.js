@@ -176,6 +176,45 @@ function ping(settings) {
   return callApp("/ping", null, settings);
 }
 
+// ---- Mise à jour de l'extension (0.2.17) ----
+// « 0.2.17 » contre « 0.2.9 » nombre par nombre : 1 si a est plus récente, -1 si plus ancienne,
+// 0 si égale ou illisible (rien de plus récent à attendre d'une version qu'on ne comprend pas).
+function compareVersions(a, b) {
+  const ok = (v) => typeof v === "string" && /^\d+(\.\d+)*$/.test(v);
+  if (!ok(a) || !ok(b)) return 0;
+  const x = a.split(".").map(Number);
+  const y = b.split(".").map(Number);
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] ?? 0) - (y[i] ?? 0);
+    if (d) return Math.sign(d);
+  }
+  return 0;
+}
+
+// Version annoncée par l'appli (app) contre celle de l'extension (mine) :
+// reload = recharger l'extension (l'appli a réécrit son dossier) ; wait = plus tard (envoi en
+// cours) ; notice = déjà tenté pour cette version sans effet (dossier pas à jour, extension
+// installée ailleurs, module temporaire Firefox) : demander de la recharger à la main ;
+// none = rien (même version, appli plus ancienne : jamais de retour en arrière).
+function reloadDecision(app, mine, tried, busy) {
+  if (compareVersions(app, mine) <= 0) return "none";
+  if (tried === app) return "notice";
+  return busy ? "wait" : "reload";
+}
+
+// Popup et options, après un ping réussi : vrai s'il faut afficher « recharge-la » ; appli plus
+// récente pas encore tentée → l'arrière-plan s'en charge.
+async function needsManualReload(res) {
+  if (res.state !== "ok") return false;
+  const { reloadTried } = await api.storage.local.get("reloadTried");
+  const what = reloadDecision(res.data?.version, api.runtime.getManifest().version, reloadTried, false);
+  if (what === "reload") api.runtime.sendMessage({ type: "fluxdl-check-update" }).catch(() => {});
+  return what === "notice";
+}
+
+// Page du guide d'installation (README : recharger l'extension après une mise à jour)
+const GUIDE_URL = "https://github.com/Sneakyquaza/fluxdl#install-from-fluxdl-recommended";
+
 function isHttp(url) {
   return /^https?:\/\//i.test(url || "");
 }

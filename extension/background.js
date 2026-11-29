@@ -77,9 +77,53 @@ api.runtime.onInstalled.addListener(setupMenu);
 // Appairage : une seule tentative à la fois (popup, options, installation)
 let pairing = null;
 function pairOnce() {
-  if (!pairing) pairing = pairWithApp().finally(() => (pairing = null));
+  if (!pairing) {
+    pairing = pairWithApp().finally(() => (pairing = null));
+    // Appairée : l'appli est peut-être plus récente que l'extension
+    pairing.then((state) => state === "paired" && checkUpdate());
+  }
   return pairing;
 }
+
+// ---- Mise à jour de l'extension (0.2.17) ----
+// L'appli réécrit le dossier de l'extension non empaquetée à chaque lancement d'une nouvelle
+// version (avant de répondre au ping) ; runtime.reload() relit ce dossier. Vérifié au démarrage
+// du service worker, après chaque envoi ou appairage, à l'ouverture du popup et des options, et
+// toutes les 5 min. Une seule tentative par version (reloadTried) : si la version n'a pas changé
+// (extension chargée d'un autre dossier, module temporaire Firefox relu depuis son zip), le popup
+// et les options demandent de la recharger à la main (reloadDecision → notice).
+const UPDATE_ALARM = "fluxdl-update";
+let sending = 0; // envois en cours : pas de rechargement au milieu
+
+async function whileSending(work) {
+  sending++;
+  try {
+    return await work();
+  } finally {
+    sending--;
+    checkUpdate();
+  }
+}
+
+async function checkUpdate() {
+  const res = await ping();
+  if (res.state !== "ok") return;
+  const version = res.data?.version;
+  const { reloadTried } = await api.storage.local.get("reloadTried");
+  // Page de liens ou options ouvertes dans un onglet : un rechargement les fermerait
+  const tabs = await api.runtime.getContexts?.({ contextTypes: ["TAB"] }).catch(() => []);
+  const busy = sending > 0 || !!pairing || !!tabs?.length;
+  if (reloadDecision(version, api.runtime.getManifest().version, reloadTried, busy) !== "reload") return;
+  await api.storage.local.set({ reloadTried: version });
+  api.runtime.reload();
+}
+
+if (api.alarms) {
+  api.alarms.onAlarm.addListener((alarm) => alarm.name === UPDATE_ALARM && checkUpdate());
+  // Recréer l'alarme à chaque réveil la repousserait sans fin
+  api.alarms.get(UPDATE_ALARM).then((a) => a || api.alarms.create(UPDATE_ALARM, { periodInMinutes: 5 }));
+}
+checkUpdate();
 
 // Juste installée et pas encore appairée : une tentative, si l'appli tourne
 api.runtime.onInstalled.addListener(async (details) => {
@@ -358,7 +402,7 @@ async function pickerData(id) {
   return pickerMemory.get(id) ?? null;
 }
 
-api.contextMenus.onClicked.addListener(async (info, tab) => {
+async function onMenuClick(info, tab) {
   if (info.menuItemId === MENU_VIDEO) {
     const site = videoPageSite(info.pageUrl);
     if (!site) {
@@ -379,7 +423,8 @@ api.contextMenus.onClicked.addListener(async (info, tab) => {
     return;
   }
   await sendManual(url, { referrer: info.pageUrl, title: tab?.title });
-});
+}
+api.contextMenus.onClicked.addListener((info, tab) => whileSending(() => onMenuClick(info, tab)));
 
 // Liens choisis dans la page de choix → appli en un envoi (/add-many, ~1,5 Mo au plus par envoi) ;
 // référent et cookies seulement pour les liens du même site que la page. Appli sans
@@ -478,6 +523,11 @@ async function handleMessage(msg, sender) {
       if (!fromOwnPage(sender)) return { error: "sender" };
       return { state: await pairOnce() };
     }
+    case "fluxdl-check-update": {
+      if (!fromOwnPage(sender)) return { error: "sender" };
+      checkUpdate();
+      return { ok: true };
+    }
     case "fluxdl-picker": {
       if (!fromOwnPage(sender)) return { error: "sender" };
       return { data: await pickerData(msg.id) };
@@ -487,8 +537,10 @@ async function handleMessage(msg, sender) {
   }
 }
 
+const SEND_TYPES = ["fluxdl-add", "fluxdl-video", "fluxdl-add-many"];
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  handleMessage(msg, sender).then(sendResponse, () => sendResponse({ error: "internal" }));
+  const work = () => handleMessage(msg, sender);
+  (SEND_TYPES.includes(msg?.type) ? whileSending(work) : work()).then(sendResponse, () => sendResponse({ error: "internal" }));
   return true;
 });
 
@@ -571,7 +623,7 @@ if (api.downloads.onDeterminingFilename) {
       suggest();
       return;
     }
-    (async () => {
+    whileSending(async () => {
       const settings = await getSettings();
       if (shouldCapture(item, settings) && (await handOver(item, settings))) {
         await dropBrowserCopy(item.id);
@@ -583,7 +635,7 @@ if (api.downloads.onDeterminingFilename) {
         return;
       }
       suggest();
-    })().catch(() => {
+    }).catch(() => {
       try {
         suggest();
       } catch {
@@ -594,7 +646,7 @@ if (api.downloads.onDeterminingFilename) {
   });
 } else {
   // Firefox : pas d'onDeterminingFilename ; pause pendant la question à l'appli
-  api.downloads.onCreated.addListener(async (item) => {
+  api.downloads.onCreated.addListener((item) => whileSending(async () => {
     if (isOwn(item) || item.state !== "in_progress") return;
     const settings = await getSettings();
     if (!shouldCapture(item, settings)) return;
@@ -610,5 +662,5 @@ if (api.downloads.onDeterminingFilename) {
     } else if (paused) {
       api.downloads.resume(item.id).catch(() => {});
     }
-  });
+  }));
 }

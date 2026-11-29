@@ -11,6 +11,7 @@ function setStatus(cls, text) {
 async function refreshStatus() {
   const res = await ping();
   $("pairRow").hidden = res.state === "ok" || res.state === "noaccess";
+  $("updateRow").hidden = !(await needsManualReload(res));
   switch (res.state) {
     case "ok":
       setStatus("on", t("statusConnected", [String(res.data?.version ?? "?")]));
@@ -72,6 +73,10 @@ async function init() {
   $("grabLinks").addEventListener("click", async () => {
     const [tab] = await api.tabs.query({ active: true, currentWindow: true });
     if (tab) await api.runtime.sendMessage({ type: "fluxdl-open-picker", tabId: tab.id });
+    window.close();
+  });
+  $("openGuide").addEventListener("click", () => {
+    api.tabs.create({ url: GUIDE_URL });
     window.close();
   });
   $("openOptions").addEventListener("click", () => {

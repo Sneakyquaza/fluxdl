@@ -56,6 +56,9 @@ A free, open-source multi-connection download manager (Windows + Linux, single e
   files (asked on the first torrent, toggle in Settings, current user only).
 - **Browser extension** (below).
 
+### New in 0.2.17
+- **The extension updates itself:** when fluxdl is updated, it rewrites the extension folder at launch and the extension (Chrome, Edge, Brave, Opera, Vivaldi) reloads itself as soon as it sees the newer app (at browser start, after a send, when the popup or options open, and every 5 minutes), never in the middle of a send and never to an older version. No more **Reload** on the extensions page, starting with the version after 0.2.17: 0.2.17 itself still needs one last manual reload, because older extensions cannot do it. If the reload does not bring the new version (extension loaded from another folder, Firefox temporary add-on), it is tried once per version and the popup and options show "Extension update: reload it on the browser's extensions page" with a link to this guide.
+
 ### New in 0.2.16
 - **Fix:** progress of videos downloaded in many parallel fragments (Twitch VODs, HLS) no longer explodes ("504 GB / 511 GB" at "836 MB/s" for a 12 GB VOD): yt-dlp's counter can step back a little with parallel fragments, which was mistaken for the start of a new file. A new file is now recognised by its name, and the counter never goes back within a file.
 
@@ -194,12 +197,13 @@ The extension is not on the browser stores yet. fluxdl carries it and guides you
   installed browsers (known install folders and the Windows `App Paths` registry; `PATH` on
   Linux), copies the folder path and opens the browser's extensions page. Then: turn on
   **Developer mode**, click **Load unpacked**, paste the path. The folder is rewritten when
-  fluxdl updates: click **Reload** on the extension's card (or restart the browser) to pick up
-  the new version.
+  fluxdl updates and the extension (0.2.17 or later) reloads itself; if the popup asks for it,
+  click **Reload** on the extension's card (or restart the browser) to pick up the new version.
 - **Firefox**: fluxdl saves `fluxdl-firefox-<version>.zip` in your download folder, copies its
   path and opens `about:debugging#/runtime/this-firefox`. Click **Load Temporary Add-on…** and
   pick the zip. Firefox removes temporary add-ons when it closes, until the extension is signed
-  by Mozilla.
+  by Mozilla. A temporary add-on does not update itself: after a fluxdl update, load the new
+  zip from the guide (the popup reminds you).
 
 If a browser refuses to open its internal page from the command line, type the address shown
 in the guide (`chrome://extensions`, `edge://extensions`, `brave://extensions`…).

@@ -40,6 +40,7 @@ async function testConnection() {
   setTest("", t("optTesting"));
   const res = await ping();
   $("test").disabled = false;
+  $("updateCard").hidden = !(await needsManualReload(res));
   const texts = {
     unpaired: "statusNotPaired",
     noaccess: "statusNoAccess",
@@ -81,6 +82,7 @@ async function init() {
   });
 
   $("test").addEventListener("click", testConnection);
+  $("openGuide").addEventListener("click", () => api.tabs.create({ url: GUIDE_URL }));
 
   // Orbes grises jamais muettes : « pas encore connecté », ou l'état réel si un jeton est là
   $("pairMsg").textContent = t("statusNotYet");

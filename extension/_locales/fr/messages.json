@@ -118,5 +118,7 @@
   "pickExts": {"message": ".zip,.pdf ou *.part*.rar"},
   "pickExtsHint": {"message": "Extensions séparées par des virgules, ou motif avec * et ?"},
   "pickSendOne": {"message": "Télécharger 1 fichier"},
-  "pickSendNone": {"message": "Aucun fichier coché"}
+  "pickSendNone": {"message": "Aucun fichier coché"},
+  "extReloadNeeded": {"message": "Mise à jour de l'extension : recharge-la dans la page des extensions"},
+  "extOpenGuide": {"message": "Comment la recharger"}
 }

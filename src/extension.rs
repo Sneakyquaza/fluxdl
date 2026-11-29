@@ -193,16 +193,64 @@ pub fn dossier() -> PathBuf {
     }
 }
 
+/// Suffixe des fichiers en cours d'écriture (renommés ensuite, retirés s'ils traînent).
+const TMP: &str = "fluxdl-tmp";
+
 /// Écrit les fichiers de l'extension (manifeste Chrome) dans `d`, en écrasant les anciens.
+/// Chaque fichier passe par un `.fluxdl-tmp` voisin renommé (jamais lu à moitié écrit) ;
+/// manifest.json en dernier : une mise à jour interrompue garde l'ancien manifeste et
+/// `mettre_a_jour` la refait au lancement suivant. Les fichiers d'une ancienne version qui ne
+/// sont plus livrés sont retirés avant le manifeste.
 pub fn extraire(d: &Path) -> io::Result<()> {
-    for (nom, octets) in FICHIERS {
+    let (manifeste, autres): (Vec<_>, Vec<_>) =
+        FICHIERS.iter().partition(|f| f.0 == "manifest.json");
+    for (nom, octets) in autres.into_iter().chain(manifeste) {
         let f = d.join(nom);
         if let Some(p) = f.parent() {
             std::fs::create_dir_all(p)?;
         }
-        std::fs::write(f, octets)?;
+        if nom == "manifest.json" {
+            retirer_obsoletes(d, d);
+        }
+        let mut tmp = f.clone().into_os_string();
+        tmp.push(format!(".{TMP}"));
+        std::fs::write(&tmp, octets)?;
+        // Windows : renommage refusé si un programme tient le fichier ouvert → écriture directe
+        if std::fs::rename(&tmp, &f).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&f, octets)?;
+        }
     }
     Ok(())
+}
+
+/// Retire sous `d` les fichiers qui ne font plus partie de l'extension : fichiers ordinaires
+/// seulement (aucun lien suivi), et seulement aux extensions des fichiers livrés (.js, .json,
+/// .png…) ou `.fluxdl-tmp` ; tout autre fichier posé là est laissé. Échecs ignorés.
+fn retirer_obsoletes(racine: &Path, d: &Path) {
+    let Ok(lus) = std::fs::read_dir(d) else {
+        return;
+    };
+    for e in lus.flatten() {
+        let p = e.path();
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if m.is_dir() {
+            retirer_obsoletes(racine, &p);
+            continue;
+        }
+        let Ok(rel) = p.strip_prefix(racine) else {
+            continue;
+        };
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        let ext = p.extension().and_then(|x| x.to_str()).unwrap_or("");
+        let livre = FICHIERS.iter().any(|f| f.0 == rel);
+        let meme_genre = ext == TMP || FICHIERS.iter().any(|f| f.0.rsplit('.').next() == Some(ext));
+        if m.is_file() && !livre && meme_genre {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 /// Au lancement : un dossier déjà extrait d'une autre version est remis à jour (le navigateur
@@ -381,11 +429,28 @@ HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\vid
         // Ancienne version : remise à jour ; fichier modifié ailleurs que le manifeste : gardé.
         std::fs::write(d.join("manifest.json"), "{}").unwrap();
         std::fs::write(d.join("popup.js"), "x").unwrap();
+        // Fichiers d'une ancienne version ou d'une écriture interrompue : retirés ; le reste reste.
+        std::fs::create_dir_all(d.join("_locales/de")).unwrap();
+        let retires = [
+            "ancien.js",
+            "_locales/de/messages.json",
+            "popup.js.fluxdl-tmp",
+        ];
+        for f in retires.iter().chain(&["notes.txt"]) {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
         mettre_a_jour(&d);
         assert_eq!(
             std::fs::read_to_string(d.join("popup.js")).unwrap(),
             String::from_utf8_lossy(FICHIERS.iter().find(|f| f.0 == "popup.js").unwrap().1)
         );
+        for f in retires {
+            assert!(!d.join(f).exists(), "{f}");
+        }
+        assert!(d.join("notes.txt").is_file());
+        for (nom, octets) in FICHIERS {
+            assert_eq!(&std::fs::read(d.join(nom)).unwrap(), octets, "{nom}");
+        }
         // Pas de dossier : rien n'est créé.
         let absent = d.join("absent");
         mettre_a_jour(&absent);

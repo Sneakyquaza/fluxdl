@@ -118,5 +118,7 @@
   "pickExts": {"message": ".zip,.pdf or *.part*.rar"},
   "pickExtsHint": {"message": "Extensions separated by commas, or a pattern with * and ?"},
   "pickSendOne": {"message": "Download 1 file"},
-  "pickSendNone": {"message": "No file checked"}
+  "pickSendNone": {"message": "No file checked"},
+  "extReloadNeeded": {"message": "Extension update: reload it on the browser's extensions page"},
+  "extOpenGuide": {"message": "How to reload"}
 }
