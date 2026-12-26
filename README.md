@@ -56,6 +56,9 @@ A free, open-source multi-connection download manager (Windows + Linux, single e
   files (asked on the first torrent, toggle in Settings, current user only).
 - **Browser extension** (below).
 
+### New in 0.2.18
+- **Images to CBZ:** turn a set of images (jpg, png, webp, gif, avif, bmp) into one `.cbz` comic file, in the order of their numbers (1, 2, … 10, not 1, 10, 2). Three ways in: the book button next to "Open a .torrent file", dropping images on the window, or "Create a CBZ" in the details of a finished image (takes every finished image of that folder). Pages can be moved, removed or added first; the images are stored untouched, and an existing file is never overwritten.
+
 ### New in 0.2.17
 - **The extension updates itself:** when fluxdl is updated, it rewrites the extension folder at launch and the extension (Chrome, Edge, Brave, Opera, Vivaldi) reloads itself as soon as it sees the newer app (at browser start, after a send, when the popup or options open, and every 5 minutes), never in the middle of a send and never to an older version. No more **Reload** on the extensions page, starting with the version after 0.2.17: 0.2.17 itself still needs one last manual reload, because older extensions cannot do it. If the reload does not bring the new version (extension loaded from another folder, Firefox temporary add-on), it is tried once per version and the popup and options show "Extension update: reload it on the browser's extensions page" with a link to this guide.
 

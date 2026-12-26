@@ -1420,7 +1420,7 @@ fn load(side: &Path) -> Option<Saved> {
 
 /// Nom libre réservé en créant son `.part` (`create_new`) : deux téléchargements lancés en même
 /// temps n'écrivent jamais dans le même fichier.
-fn reserve_name(dir: &Path, name: &str) -> Result<String, String> {
+pub fn reserve_name(dir: &Path, name: &str) -> Result<String, String> {
     loop {
         let n = unique_name(dir, name);
         match OpenOptions::new()

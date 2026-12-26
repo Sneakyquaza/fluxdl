@@ -3,6 +3,7 @@
 //! commande (`--capture DOSSIER`, `--benchmark URL`).
 
 mod apres;
+mod cbz;
 mod cookies;
 mod extension;
 mod github;

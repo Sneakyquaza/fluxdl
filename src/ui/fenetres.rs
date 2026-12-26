@@ -77,6 +77,7 @@ impl App {
                     *rx = None;
                 }
             }
+            Some(Modale::Cbz(f)) => f.suivre(),
             Some(Modale::Outils { url, etat }) => {
                 let fini = match etat {
                     EtatOutils::Lecture(rx) => {
@@ -207,6 +208,220 @@ impl App {
             }
             self.modale = None;
         }
+    }
+
+    /// « Créer un CBZ » : pages dans l'ordre, avancement, puis résultat. Vrai = fermer (une
+    /// création en cours s'arrête quand la fenêtre est lâchée).
+    fn contenu_cbz(&mut self, ui: &mut Ui, mut f: FenetreCbz) -> bool {
+        let l = self.settings.lang;
+        titre_modale(ui, Icone::Livre, t(l, "Create a CBZ"));
+        let w = ui.available_width();
+        if let Some(Ok(c)) = &f.resultat {
+            ui.label(
+                egui::RichText::new(t(l, "CBZ created."))
+                    .font(demi(14.5))
+                    .color(SUCCES),
+            );
+            ui.add_space(4.0);
+            let g = ligne(ui, cbz::nom(c), moyen(13.5), TEXTE, w);
+            let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
+            ui.painter().galley(r.min, g, TEXTE);
+            let dir = c.parent().unwrap_or(Path::new("."));
+            let g = ligne(ui, dir.to_string_lossy(), regulier(12.0), TEXTE3, w);
+            let (r, _) = ui.allocate_exact_size(vec2(w, g.size().y), Sense::hover());
+            ui.painter().galley(r.min, g, TEXTE3);
+            // Ouvrir · Ouvrir le dossier · Fermer.
+            ui.add_space(16.0);
+            let (r, _) = ui.allocate_exact_size(vec2(w, 38.0), Sense::hover());
+            let peintre = ui.painter().clone();
+            let largeur = |s: &str, marge: f32| {
+                peintre.layout_no_wrap(s.into(), demi(13.5), TEXTE).size().x + marge
+            };
+            let ouvrir = t(l, "Open");
+            let bw = largeur(ouvrir, 64.0);
+            let b = Rect::from_min_size(pos2(r.right() - bw, r.top()), vec2(bw, 38.0));
+            if a_la_place(ui, b, |ui| {
+                bouton_gel_ouvert(ui, ouvrir, Some(Icone::Livre), b.size(), GEL_BLEU, true)
+            })
+            .clicked()
+            {
+                open_folder(c);
+                return true;
+            }
+            let mut x = b.left() - 10.0;
+            for (nom, dossier) in [(t(l, "Open the folder"), true), (t(l, "Close"), false)] {
+                let bw = largeur(nom, 44.0);
+                let b = Rect::from_min_size(pos2(x - bw, r.top()), vec2(bw, 38.0));
+                if a_la_place(ui, b, |ui| bouton_secondaire(ui, nom, None, b.size())).clicked() {
+                    if dossier {
+                        open_folder(dir);
+                    }
+                    return true;
+                }
+                x = b.left() - 10.0;
+            }
+            self.modale = Some(Modale::Cbz(f));
+            return false;
+        }
+        if let Some(tache) = &f.tache {
+            let fait = tache.suivi.fait.load(Ordering::Relaxed);
+            let total = tache.suivi.total.load(Ordering::Relaxed).max(1);
+            let frac = (fait as f64 / total as f64).min(1.0) as f32;
+            paragraphe(
+                ui,
+                &format!("{} {:.0}%", t(l, "Creating the CBZ…"), frac * 100.0),
+            );
+            ui.add_space(8.0);
+            let (r, _) = ui.allocate_exact_size(vec2(w, 10.0), Sense::hover());
+            jauge(ui.painter(), r, frac, ACCENT, true);
+            if boutons(ui, t(l, "Stop"), "", false).is_some() {
+                tache.suivi.stop.store(true, Ordering::Relaxed);
+            }
+            self.modale = Some(Modale::Cbz(f));
+            return false;
+        }
+        paragraphe(
+            ui,
+            t(
+                l,
+                "One page per image, in this order. The images stay as they are.",
+            ),
+        );
+        ui.add_space(8.0);
+        // Liste : numéro, nom, monter, descendre, retirer.
+        let n = f.images.len();
+        // Sous la liste : boutons, nom du fichier, et le message d'erreur (deux lignes).
+        let reste = if f.resultat.is_some() { 200.0 } else { 150.0 };
+        let mut echange = None;
+        let mut retire = None;
+        egui::ScrollArea::vertical()
+            .id_salt("cbz-pages")
+            .max_height((milieu_max(ui) - reste).max(120.0))
+            .auto_shrink([false, true])
+            .show_rows(ui, 28.0, n, |ui, vues| {
+                for k in vues {
+                    let (r, _) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
+                    texte(
+                        ui,
+                        pos2(r.left() + 34.0, r.center().y),
+                        Align2::RIGHT_CENTER,
+                        &(k + 1).to_string(),
+                        demi(12.5),
+                        TEXTE3,
+                    );
+                    let bouton = |place: f32, i, aide| {
+                        let b = Rect::from_center_size(
+                            pos2(r.right() - 24.0 - 30.0 * place, r.center().y),
+                            Vec2::splat(26.0),
+                        );
+                        bouton_icone_ici(
+                            ui,
+                            b,
+                            egui::Id::unique(("cbz", k, place as u8)),
+                            i,
+                            t(l, aide),
+                        )
+                        .clicked()
+                    };
+                    if k > 0 && bouton(2.0, Icone::Haut, "Move up") {
+                        echange = Some((k, k - 1));
+                    }
+                    if k + 1 < n && bouton(1.0, Icone::Bas, "Move down") {
+                        echange = Some((k, k + 1));
+                    }
+                    if bouton(0.0, Icone::Fermer, "Remove from the pages") {
+                        retire = Some(k);
+                    }
+                    let x = r.left() + 46.0;
+                    let g = ligne(
+                        ui,
+                        cbz::nom(&f.images[k]),
+                        regulier(13.0),
+                        TEXTE,
+                        r.right() - 104.0 - x,
+                    );
+                    ui.painter()
+                        .galley(pos2(x, r.center().y - g.size().y / 2.0), g, TEXTE);
+                }
+            });
+        if let Some((a, b)) = echange {
+            f.images.swap(a, b);
+        }
+        if let Some(k) = retire {
+            f.images.remove(k);
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let bouton = |ui: &mut Ui, s: &str, i| {
+                let bw = ui
+                    .painter()
+                    .layout_no_wrap(s.into(), demi(13.5), TEXTE)
+                    .size()
+                    .x
+                    + 50.0;
+                bouton_secondaire(ui, s, Some(i), vec2(bw, 32.0)).clicked()
+            };
+            if bouton(ui, t(l, "Add images…"), Icone::Dossier) && self.picker_images.is_none() {
+                let depart = f.images.first().and_then(|p| p.parent()).map_or_else(
+                    || self.settings.folder.clone(),
+                    |d| d.to_string_lossy().into_owned(),
+                );
+                self.picker_images = Some(choose_images(&depart));
+            }
+            if !f.triee() && bouton(ui, t(l, "Sort by number"), Icone::Actualiser) {
+                f.trier();
+            }
+        });
+        ui.add_space(10.0);
+        let (r, _) = ui.allocate_exact_size(vec2(w, 36.0), Sense::hover());
+        let lx = texte(
+            ui,
+            r.left_center(),
+            Align2::LEFT_CENTER,
+            t(l, "File name"),
+            regulier(13.0),
+            TEXTE2,
+        );
+        let rx = texte(
+            ui,
+            r.right_center(),
+            Align2::RIGHT_CENTER,
+            ".cbz",
+            regulier(13.0),
+            TEXTE2,
+        );
+        let zone = Rect::from_min_max(
+            pos2(r.left() + lx + 12.0, r.top()),
+            pos2(r.right() - rx - 8.0, r.bottom()),
+        );
+        let rep = champ(ui, zone, &mut f.nom, "images", None, regulier(13.5));
+        let entree = rep.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if let Some(Err(e)) = &f.resultat {
+            ui.add_space(8.0);
+            let m = match e {
+                cbz::Erreur::Image(nom, detail) => {
+                    format!("{} {nom} ({detail})", t(l, "Cannot read this image:"))
+                }
+                cbz::Erreur::Ecriture(m) => {
+                    format!("{} {}", t(l, "CBZ not created:"), crate::i18n::tr(l, m))
+                }
+                cbz::Erreur::Arrete => String::new(),
+            };
+            ui.add(
+                egui::Label::new(egui::RichText::new(m).font(regulier(13.0)).color(DANGER)).wrap(),
+            );
+        }
+        let n = f.images.len();
+        let ok = format!("{} ({n} {})", t(l, "Create the CBZ"), compte(l, n, "pages"));
+        match boutons_avec(ui, t(l, "Cancel"), &ok, n > 0, Icone::Livre, GEL_VERT) {
+            Some(false) => return true,
+            r if n > 0 && (r == Some(true) || entree) => f.creer(),
+            _ => {}
+        }
+        self.modale = Some(Modale::Cbz(f));
+        false
     }
 
     /// Contenu de la fenêtre ouverte ; vrai = fermer.
@@ -577,6 +792,7 @@ impl App {
                 return false;
             }
             Modale::Guide(g) => return self.contenu_guide(ui, g),
+            Modale::Cbz(f) => return self.contenu_cbz(ui, f),
             Modale::Appairage {
                 depuis,
                 origine,

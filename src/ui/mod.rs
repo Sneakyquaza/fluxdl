@@ -15,7 +15,7 @@ use crate::maj::{self, Maj};
 use crate::serveur::{self, Demande, Statut};
 use crate::stats::{self, Stats};
 use crate::store::{self, Entry, Fin, Kind, Lang, Retrait, Settings, Status};
-use crate::{plan, torrent, video};
+use crate::{cbz, plan, torrent, video};
 use dlcore::engine::{self, Control, Live, Options, Outcome, Seau, Segment, WorkerStat};
 use dlcore::APP_NAME;
 use draw::*;
@@ -164,6 +164,100 @@ struct TacheFichier {
     rx: Receiver<Result<String, String>>,
 }
 
+/// Fenêtre « Créer un CBZ » : pages dans l'ordre, nom du fichier, création dans un fil.
+struct FenetreCbz {
+    images: Vec<PathBuf>,
+    nom: String,
+    tache: Option<TacheCbz>,
+    resultat: Option<Result<PathBuf, cbz::Erreur>>,
+}
+
+/// Création en cours ; lâchée (fenêtre fermée ou remplacée), elle s'arrête.
+struct TacheCbz {
+    suivi: Arc<apres::Suivi>,
+    fil: Option<JoinHandle<Result<PathBuf, cbz::Erreur>>>,
+}
+
+impl Drop for TacheCbz {
+    fn drop(&mut self) {
+        self.suivi.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+impl FenetreCbz {
+    fn new(images: Vec<PathBuf>) -> Self {
+        let mut f = Self {
+            images: Vec::new(),
+            nom: String::new(),
+            tache: None,
+            resultat: None,
+        };
+        f.ajouter(images);
+        // Nom proposé : le dossier de la 1re page.
+        f.nom = f
+            .images
+            .first()
+            .and_then(|p| p.parent())
+            .map(cbz::nom)
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "images".into());
+        f
+    }
+
+    /// Liste modifiable : ni création en cours, ni .cbz déjà fait.
+    fn modifiable(&self) -> bool {
+        self.tache.is_none() && !matches!(self.resultat, Some(Ok(_)))
+    }
+
+    fn triee(&self) -> bool {
+        self.images.is_sorted_by(|a, b| cbz::ordre(a, b).is_le())
+    }
+
+    fn trier(&mut self) {
+        self.images.sort_by(|a, b| cbz::ordre(a, b));
+    }
+
+    /// Nouvelles images à leur place ; ordre déjà changé à la main : à la fin, triées entre elles.
+    fn ajouter(&mut self, mut images: Vec<PathBuf>) {
+        let triee = self.triee();
+        images.sort_by(|a, b| cbz::ordre(a, b));
+        for i in images {
+            if !self.images.contains(&i) {
+                self.images.push(i);
+            }
+        }
+        if triee {
+            self.trier();
+        }
+    }
+
+    fn creer(&mut self) {
+        let suivi = Arc::new(apres::Suivi::default());
+        let (s, images, nom) = (suivi.clone(), self.images.clone(), self.nom.clone());
+        self.resultat = None;
+        self.tache = Some(TacheCbz {
+            suivi,
+            fil: Some(std::thread::spawn(move || cbz::creer(&images, &nom, &s))),
+        });
+    }
+
+    /// Fin du fil ; arrêtée : retour à la liste, sans message.
+    fn suivre(&mut self) {
+        let Some(h) = self
+            .tache
+            .as_mut()
+            .and_then(|t| t.fil.take_if(|h| h.is_finished()))
+        else {
+            return;
+        };
+        let r = h
+            .join()
+            .unwrap_or_else(|_| Err(cbz::Erreur::Ecriture("panic".into())));
+        self.tache = None;
+        self.resultat = (r != Err(cbz::Erreur::Arrete)).then_some(r);
+    }
+}
+
 /// Résultat attendu d'un fil (infos vidéo, aperçu de torrent…).
 type Attente<T> = Option<Receiver<T>>;
 
@@ -228,6 +322,8 @@ enum Modale {
         apercu: Option<Result<torrent::Apercu, String>>,
         coches: Vec<bool>,
     },
+    /// Images choisies → un .cbz.
+    Cbz(FenetreCbz),
     /// Premier torrent (Windows) : ouvrir les liens magnet et .torrent avec l'appli ?
     Association,
     /// Le lien mène à une page web, pas à un fichier : l'ouvrir dans le navigateur.
@@ -330,6 +426,10 @@ pub struct App {
     picker: Option<Receiver<String>>,
     /// Sélecteur de fichier .torrent ouvert dans un fil.
     picker_torrent: Option<Receiver<String>>,
+    /// Sélecteur d'images (.cbz) ouvert dans un fil.
+    picker_images: Option<Receiver<Vec<PathBuf>>>,
+    /// Images pour la fenêtre « Créer un CBZ », en attente tant qu'une autre est ouverte.
+    images_cbz: Vec<PathBuf>,
     maj: Maj,
     /// Prochaine recherche silencieuse de mise à jour (toutes les 6 h).
     maj_prochaine: f64,
@@ -390,6 +490,8 @@ pub struct App {
     resultats: HashMap<(u64, Outil), Result<String, String>>,
     /// Outil lancé ou arrêté dans le panneau de détail (dessiné sans `&mut`).
     outil_demande: std::cell::Cell<Option<(u64, Outil)>>,
+    /// « Créer un CBZ » depuis cette image finie (même raison).
+    cbz_demande: std::cell::Cell<Option<u64>>,
     /// Empreinte collée pour la comparer à celle calculée.
     sha_colle: std::cell::RefCell<String>,
     /// Le sélecteur de dossier ouvert choisit le dossier de cette catégorie (tri par type).
@@ -450,6 +552,8 @@ impl App {
             astuce: (0, 0, 0.0),
             picker: None,
             picker_torrent: None,
+            picker_images: None,
+            images_cbz: Vec::new(),
             maj: Maj::new({
                 let c = ctx.clone();
                 move || c.request_repaint()
@@ -486,6 +590,7 @@ impl App {
             taches: HashMap::new(),
             resultats: HashMap::new(),
             outil_demande: Default::default(),
+            cbz_demande: Default::default(),
             sha_colle: Default::default(),
             picker_cat: None,
             historique: Vec::new(),
@@ -1406,6 +1511,51 @@ impl App {
         }
     }
 
+    /// Images terminées de la file, dans le même dossier que `id` et encore sur le disque.
+    fn images_finies(&self, id: u64) -> Vec<PathBuf> {
+        let Some(dir) = self.entries.iter().find(|e| e.id == id).map(|e| &e.dir) else {
+            return Vec::new();
+        };
+        self.entries
+            .iter()
+            .filter(|e| e.status == Status::Done && Path::new(&e.dir) == Path::new(dir))
+            .filter_map(|e| Some(Path::new(&e.dir).join(e.name.as_ref()?)))
+            .filter(|p| cbz::est_image(p) && p.is_file())
+            .collect()
+    }
+
+    /// Images choisies, déposées ou demandées depuis le détail : ajoutées à la fenêtre « Créer
+    /// un CBZ » ouverte, sinon elle s'ouvre dès qu'aucune autre ne l'est.
+    fn suivre_cbz(&mut self) {
+        if let Some(rx) = &self.picker_images {
+            match rx.try_recv() {
+                Ok(v) => {
+                    self.picker_images = None;
+                    self.images_cbz.extend(v);
+                }
+                Err(TryRecvError::Disconnected) => self.picker_images = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(id) = self.cbz_demande.take() {
+            let v = self.images_finies(id);
+            self.images_cbz.extend(v);
+        }
+        if self.images_cbz.is_empty() {
+            return;
+        }
+        match &mut self.modale {
+            None => {
+                let v = std::mem::take(&mut self.images_cbz);
+                self.modale = Some(Modale::Cbz(FenetreCbz::new(v)));
+            }
+            Some(Modale::Cbz(f)) if f.modifiable() => {
+                f.ajouter(std::mem::take(&mut self.images_cbz));
+            }
+            Some(_) => {}
+        }
+    }
+
     /// Dossier d'une extraction précédente encore présent : celui du résultat affiché, sinon
     /// celui d'une 1re extraction (« paquet » à côté de « paquet.zip »).
     fn deja_extrait(&self, id: u64) -> Option<String> {
@@ -1428,6 +1578,7 @@ impl App {
                     | Modale::Liste { rx: Some(_), .. }
                     | Modale::Torrent { rx: Some(_), .. }
                     | Modale::Outils { .. }
+                    | Modale::Cbz(FenetreCbz { tache: Some(_), .. })
                     | Modale::Appairage { .. }
                     | Modale::FinCompte { .. }
             )
@@ -2475,8 +2626,21 @@ impl App {
             {
                 self.picker_torrent = Some(choose_torrent(&self.settings.folder));
             }
-            let sha =
-                Rect::from_min_size(pos2(bt.left() - 8.0 - 112.0, r.top()), vec2(112.0, 30.0));
+            // Images → .cbz : à gauche du .torrent.
+            let bi = bt.translate(vec2(-34.0, 0.0));
+            if bouton_icone_ici(
+                ui,
+                bi,
+                egui::Id::unique("creer-cbz"),
+                Icone::Livre,
+                t(l, "Create a CBZ from images"),
+            )
+            .clicked()
+                && self.picker_images.is_none()
+            {
+                self.picker_images = Some(choose_images(&self.settings.folder));
+            }
+            let sha = Rect::from_min_size(pos2(bi.left() - 8.0 - 78.0, r.top()), vec2(78.0, 30.0));
             champ(ui, sha, &mut self.sha, "SHA-256", None, regulier(12.5))
                 .on_hover_text(t(l, "Optional checksum, verified after download."));
             // Dossier : clic = sélecteur natif.
@@ -3424,6 +3588,21 @@ impl App {
                 };
                 if bouton_secondaire(ui, m, Some(i), vec2(176.0, 32.0)).clicked() {
                     demande(Outil::Sha);
+                }
+                if cbz::est_image(Path::new(n))
+                    && bouton_secondaire(
+                        ui,
+                        t(l, "Create a CBZ"),
+                        Some(Icone::Livre),
+                        vec2(144.0, 32.0),
+                    )
+                    .on_hover_text(t(
+                        l,
+                        "All finished images of this folder in one comic file, in order.",
+                    ))
+                    .clicked()
+                {
+                    self.cbz_demande.set(Some(e.id));
                 }
             }
         });
@@ -5168,6 +5347,7 @@ impl eframe::App for App {
                 montrer(ctx);
             }
         }
+        self.suivre_cbz();
         // Lien copié ailleurs : bulle, sauf copie de l'appli ou lien déjà dans la file.
         if let Some(l) = self.presse.as_ref().and_then(|rx| rx.try_iter().last()) {
             if self.settings.clipboard_watch
@@ -5198,14 +5378,17 @@ impl eframe::App for App {
         self.suivre_modale();
         // Nom chinois, japonais ou coréen : police du système chargée à la première rencontre.
         if !self.cjk {
-            let torrent = match &self.modale {
+            let fenetre = match &self.modale {
                 Some(Modale::Torrent {
                     apercu: Some(Ok(a)),
                     ..
                 }) => a.fichiers.iter().any(|f| besoin_cjk(&f.nom)) || besoin_cjk(&a.nom),
+                Some(Modale::Cbz(f)) => {
+                    besoin_cjk(&f.nom) || f.images.iter().any(|p| besoin_cjk(&cbz::nom(p)))
+                }
                 _ => false,
             };
-            if torrent
+            if fenetre
                 || self
                     .entries
                     .iter()
@@ -5225,6 +5408,7 @@ impl eframe::App for App {
                 || self.bench.handle.is_some()
                 || self.picker.is_some()
                 || self.picker_torrent.is_some()
+                || self.picker_images.is_some()
                 || !self.taches.is_empty()
                 || matches!(
                     self.maj.etat(),
@@ -5241,7 +5425,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // .torrent glissés sur la fenêtre.
+        // .torrent, raccourcis et images glissés sur la fenêtre.
         let poses: Vec<String> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -5260,6 +5444,9 @@ impl eframe::App for App {
                 if let Some(u) = lien {
                     self.ajouter(u, None, None, false);
                 }
+            } else if cbz::est_image(Path::new(&f)) {
+                self.images_cbz.push(f.into());
+                ctx.request_repaint();
             } else {
                 self.ajouter(f, None, None, true);
             }
@@ -5406,6 +5593,11 @@ impl eframe::App for App {
         if self.capture.is_some() {
             return;
         }
+        // .cbz en cours : arrêt demandé tout de suite, effacement attendu à la fin.
+        let cbz = match self.modale.take() {
+            Some(Modale::Cbz(mut f)) => f.tache.as_mut().and_then(|t| t.fil.take()),
+            _ => None,
+        };
         // Arrêt propre : l'état de chaque téléchargement est sauvé, il reprendra au lancement.
         for j in self
             .jobs
@@ -5435,6 +5627,11 @@ impl eframe::App for App {
         }
         if self.stats_sale {
             stats::sauver(&store::data_dir(), &self.stats);
+        }
+        // Fichier partiel du .cbz effacé par son fil (gros fichier, disque chargé : 10 s au plus).
+        let fin = std::time::Instant::now() + Duration::from_secs(10);
+        while cbz.as_ref().is_some_and(|h| !h.is_finished()) && std::time::Instant::now() < fin {
+            std::thread::sleep(Duration::from_millis(20));
         }
         if let Some(exe) = &self.relance {
             maj::relancer(exe);
@@ -5836,6 +6033,66 @@ fn pick_torrent(depart: &str) -> Option<String> {
     None
 }
 
+/// Sélecteur d'images (plusieurs à la fois) dans un fil.
+fn choose_images(depart: &str) -> Receiver<Vec<PathBuf>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let depart = depart.to_string();
+    std::thread::spawn(move || {
+        let _ = tx.send(pick_images(&depart));
+    });
+    rx
+}
+
+#[cfg(windows)]
+fn pick_images(depart: &str) -> Vec<PathBuf> {
+    rfd::FileDialog::new()
+        .set_directory(depart)
+        .add_filter("Images", &cbz::EXTENSIONS)
+        .pick_files()
+        .unwrap_or_default()
+}
+
+#[cfg(not(windows))]
+fn pick_images(depart: &str) -> Vec<PathBuf> {
+    // Les filtres distinguent la casse : « *.jpg *.JPG … ».
+    let motifs = cbz::EXTENSIONS
+        .map(|e| format!("*.{e} *.{}", e.to_uppercase()))
+        .join(" ");
+    let essais: [(&str, Vec<String>); 2] = [
+        (
+            "zenity",
+            vec![
+                "--file-selection".into(),
+                "--multiple".into(),
+                // Un chemin par ligne (« | », par défaut, est permis dans un nom).
+                "--separator=\n".into(),
+                format!("--file-filter=Images | {motifs}"),
+                format!("--filename={depart}/"),
+            ],
+        ),
+        (
+            "kdialog",
+            vec![
+                "--getopenfilename".into(),
+                depart.into(),
+                motifs,
+                "--multiple".into(),
+                "--separate-output".into(),
+            ],
+        ),
+    ];
+    for (prog, args) in essais {
+        if let Ok(o) = std::process::Command::new(prog).args(&args).output() {
+            return String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(PathBuf::from)
+                .filter(|p| cbz::est_image(p))
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
 #[cfg(windows)]
 fn pick_folder(depart: &str) -> Option<String> {
     rfd::FileDialog::new()
@@ -6099,6 +6356,82 @@ mod tests {
             fin_de_chemin(&format!("/{}", "x".repeat(40)), 30),
             format!("…/{}", "x".repeat(40))
         );
+    }
+
+    /// « Créer un CBZ » : images finies du même dossier, dans l'ordre, sans doublon ; attend
+    /// qu'une autre fenêtre se ferme ; fermée pendant la création, tout s'arrête.
+    #[test]
+    fn fenetre_cbz() {
+        let d = std::env::temp_dir().join(format!("fluxdl-test-ui-cbz-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Some(d.join("cap")), None);
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+        app.entries.clear();
+        app.settings.folder = d.display().to_string();
+        let mut id = 0;
+        for (nom, statut, existe) in [
+            ("10.jpg", Status::Done, true),
+            ("2.jpg", Status::Done, true),
+            ("1.PNG", Status::Done, true),
+            ("3.jpg", Status::Done, false),
+            ("4.jpg", Status::Paused, true),
+            ("lis.txt", Status::Done, true),
+        ] {
+            if existe {
+                std::fs::write(d.join(nom), nom).unwrap();
+            }
+            let e = app.nouvelle(format!("https://a.b/{nom}"), Kind::Http);
+            e.name = Some(nom.into());
+            e.status = statut;
+            id = e.id;
+        }
+        let noms = |app: &App| match &app.modale {
+            Some(Modale::Cbz(f)) => f.images.iter().map(|p| cbz::nom(p)).collect(),
+            _ => Vec::new(),
+        };
+        app.modale = Some(Modale::ViderHistorique);
+        app.cbz_demande.set(Some(id));
+        app.suivre_cbz();
+        assert!(matches!(app.modale, Some(Modale::ViderHistorique)));
+        app.modale = None;
+        app.suivre_cbz();
+        assert_eq!(noms(&app), ["1.PNG", "2.jpg", "10.jpg"]);
+        // Fenêtre ouverte : ajout à sa place, doublon ignoré.
+        app.images_cbz = vec![d.join("4.jpg"), d.join("2.jpg")];
+        app.suivre_cbz();
+        assert_eq!(noms(&app), ["1.PNG", "2.jpg", "4.jpg", "10.jpg"]);
+        // Ordre changé à la main : gardé, ajouts à la fin.
+        let Some(Modale::Cbz(f)) = &mut app.modale else {
+            panic!("fenêtre fermée");
+        };
+        f.images.swap(0, 1);
+        f.ajouter(vec![d.join("3.jpg")]);
+        assert_eq!(cbz::nom(&f.images[0]), "2.jpg");
+        assert_eq!(cbz::nom(&f.images[4]), "3.jpg");
+        // Image absente : erreur, liste gardée ; puis création.
+        let attendre = |f: &mut FenetreCbz| {
+            f.creer();
+            while f.tache.is_some() {
+                std::thread::sleep(Duration::from_millis(5));
+                f.suivre();
+            }
+        };
+        attendre(f);
+        assert!(matches!(f.resultat, Some(Err(cbz::Erreur::Image(..)))) && f.modifiable());
+        f.images.pop();
+        attendre(f);
+        let nom = d.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(f.resultat, Some(Ok(d.join(format!("{nom}.cbz")))));
+        // Fenêtre fermée pendant la création : arrêt demandé au fil.
+        f.creer();
+        let suivi = f.tache.as_ref().unwrap().suivi.clone();
+        app.modale = None;
+        assert!(suivi.stop.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Lot J (23) : « Extraire » sur une archive dont le dossier d'extraction est encore là →

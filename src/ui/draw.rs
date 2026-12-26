@@ -678,6 +678,11 @@ pub enum Icone {
     Film,
     /// Courbe qui monte sur deux axes (Stats).
     Graphe,
+    /// Livre ouvert (images → .cbz).
+    Livre,
+    /// Chevrons (monter, descendre une page).
+    Haut,
+    Bas,
 }
 
 fn trait_(p: &egui::Painter, pts: &[Pos2], s: Stroke) {
@@ -849,6 +854,25 @@ pub fn icone(p: &egui::Painter, r: Rect, i: Icone, c: Color32) {
             trait_(p, &pts, s);
             p.circle_filled(pts[3], 1.6 * k, c);
         }
+        Icone::Livre => {
+            // Deux pages de part et d'autre du dos.
+            for d in [-1.0, 1.0] {
+                let x = |v: f32| 8.0 + d * v;
+                p.add(Shape::closed_line(
+                    vec![
+                        q(8.0, 4.5),
+                        q(x(2.5), 3.0),
+                        q(x(6.5), 3.0),
+                        q(x(6.5), 12.0),
+                        q(x(2.5), 12.0),
+                        q(8.0, 13.5),
+                    ],
+                    s,
+                ));
+            }
+        }
+        Icone::Haut => trait_(p, &[q(3.5, 10.5), q(8.0, 6.0), q(12.5, 10.5)], s),
+        Icone::Bas => trait_(p, &[q(3.5, 6.0), q(8.0, 10.5), q(12.5, 6.0)], s),
     }
 }
 
