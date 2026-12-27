@@ -32,6 +32,13 @@
       <p id="empty" class="hint" data-i18n="pickEmpty" hidden></p>
     </section>
 
+    <form id="cbz" class="cbz card" hidden>
+      <label for="cbzName" data-i18n="pickCbzName"></label>
+      <input type="text" id="cbzName" maxlength="120" spellcheck="false" autocomplete="off">
+      <span>.cbz</span>
+      <button type="submit" id="sendCbz" class="go" data-i18n-title="pickCbzHint"></button>
+    </form>
+
     <div class="footer">
       <p id="msg" class="msg" role="status"></p>
       <button type="button" id="send" class="go"></button>

@@ -36,7 +36,8 @@ main { max-width: 760px; margin: 0 auto; }
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: calc(100vh - 260px);
+  /* Boutons d'envoi (deux rangées) visibles sans défiler la page */
+  max-height: calc(100vh - 410px);
   min-height: 120px;
   overflow: auto;
   background: rgba(255, 255, 255, 0.55);
@@ -73,8 +74,13 @@ main { max-width: 760px; margin: 0 auto; }
 .list .state { font-weight: 700; font-size: 12px; min-width: 1.2em; }
 .list .state.ok { color: var(--green-dark); }
 .list .state.err { color: var(--red); }
+.cbz { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cbz[hidden] { display: none; }
+.cbz label { margin: 0; font-weight: 600; }
+.cbz input { flex: 1; min-width: 160px; margin: 0; }
 .footer { display: flex; align-items: center; justify-content: flex-end; gap: 12px; }
 .footer .msg { margin: 0; }
+.footer button { flex: none; }
 @media (max-width: 480px) {
   .list label { grid-template-columns: auto 1fr auto; }
   .list .ext { display: none; }

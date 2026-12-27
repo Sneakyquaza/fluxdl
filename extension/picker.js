@@ -1,9 +1,10 @@
 // Page de choix des liens d'une page : filtres par type, par extension et par texte, cases à
-// cocher, envoi groupé à l'appli (/add-many ; appli plus ancienne : un par un).
+// cocher, envoi groupé à l'appli (/add-many ; appli plus ancienne : un par un), ou images cochées
+// réunies par l'appli en un seul .cbz.
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-let links = []; // { url, text, media, dl, name, host, ext, type, likely, checked, state }
+let links = []; // { url, text, media, img, dl, name, host, ext, type, likely, checked, state }
 let referrer = "";
 let sending = false;
 let type = "all";
@@ -94,7 +95,29 @@ function chosen() {
   return visible().filter((l) => l.checked && l.state !== "ok");
 }
 
+// Images qu'un .cbz accepte (src/cbz.rs, EXTENSIONS). Adresse sans extension connue : seulement
+// si c'est une image affichée par la page (<img>) ; l'appli vérifie de toute façon le contenu.
+const CBZ_EXTS = "jpg,jpeg,png,webp,gif,avif,bmp";
+function forCbz(l) {
+  return !l.url.startsWith("magnet:") && (CBZ_EXTS.split(",").includes(l.ext) || (l.img === true && !l.type));
+}
+
+// Titre de la page → nom de fichier proposé (l'appli nettoie encore)
+function cbzNameOf(title) {
+  return String(title || "")
+    .replace(/[\u0000-\u001f\u007f/\\:*?"<>|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120)
+    .trim();
+}
+
 function updateCount(shown) {
+  const pages = chosen().filter(forCbz).length;
+  $("cbz").hidden = pages === 0;
+  $("sendCbz").textContent = t("pickSendCbz", [String(pages)]);
+  $("sendCbz").disabled = sending;
+
   const n = chosen().length;
   $("count").textContent = t("pickCount", [String(n), String(shown.length)]);
   $("send").textContent = t(n === 0 ? "pickSendNone" : n === 1 ? "pickSendOne" : "pickSend", [String(n)]);
@@ -232,6 +255,28 @@ async function sendChecked() {
   }
 }
 
+const CBZ_ERRORS = { oldapp: "pickCbzOldApp", toobig: "pickCbzTooBig", rate: "notifRateLimited" };
+
+async function sendCbz() {
+  const todo = chosen().filter(forCbz);
+  if (!todo.length || sending) return;
+  sending = true;
+  render();
+  const name = $("cbzName").value.trim();
+  const res = await api.runtime.sendMessage({ type: "fluxdl-add-cbz", urls: todo.map((l) => l.url), referrer, name });
+  const ok = res?.state === "ok";
+  for (const l of todo) {
+    l.state = ok ? "ok" : "";
+    if (ok) l.checked = false;
+  }
+  sending = false;
+  render();
+  $("msg").textContent = ok
+    ? t("pickCbzSent", [String(todo.length)])
+    : t(CBZ_ERRORS[res?.state] ?? STOP_KEYS[res?.state] ?? "statusError");
+  $("msg").className = "msg " + (ok ? "ok" : "err");
+}
+
 async function init() {
   localizePage();
   const s = await getSettings();
@@ -253,7 +298,7 @@ async function init() {
     const likely = l.media || l.dl || !!kind || exts.has(ext) || l.url.startsWith("magnet:");
     // Non cochés d'avance : images (icônes, logos…) et liens d'un autre site que la page
     const other = !l.url.startsWith("magnet:") && !!data.page && !sameSite(l.url, data.page);
-    const checked = likely && kind !== "images" && !other;
+    const checked = likely && kind !== "images" && !(l.img && !kind) && !other;
     return { ...l, name, host: l.url.startsWith("magnet:") ? "magnet" : hostOf(l.url), ext, type: kind, likely, checked, state: "" };
   });
   places(links).forEach((p, i) => (links[i].place = p));
@@ -264,6 +309,11 @@ async function init() {
   $("all").addEventListener("click", () => setAll(true));
   $("none").addEventListener("click", () => setAll(false));
   $("send").addEventListener("click", sendChecked);
+  $("cbzName").value = cbzNameOf(data.title);
+  $("cbz").addEventListener("submit", (e) => {
+    e.preventDefault();
+    sendCbz();
+  });
   render();
 }
 

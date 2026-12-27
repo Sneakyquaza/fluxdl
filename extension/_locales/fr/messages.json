@@ -119,6 +119,12 @@
   "pickExtsHint": {"message": "Extensions séparées par des virgules, ou motif avec * et ?"},
   "pickSendOne": {"message": "Télécharger 1 fichier"},
   "pickSendNone": {"message": "Aucun fichier coché"},
+  "pickSendCbz": {"message": "Télécharger en CBZ ($N$)", "placeholders": {"n": {"content": "$1", "example": "17"}}},
+  "pickCbzName": {"message": "Nom du CBZ"},
+  "pickCbzHint": {"message": "Les images cochées, rangées par nom (1, 2, 3…), dans un seul fichier .cbz. Les autres liens cochés n'en font pas partie."},
+  "pickCbzSent": {"message": "$N$ image(s) envoyée(s) : fluxdl en fait un seul fichier CBZ.", "placeholders": {"n": {"content": "$1", "example": "17"}}},
+  "pickCbzOldApp": {"message": "Mets fluxdl à jour (0.2.19 ou plus) pour télécharger en CBZ. Rien n'a été envoyé."},
+  "pickCbzTooBig": {"message": "Trop d'images pour un seul CBZ : coches-en moins. Rien n'a été envoyé."},
   "extReloadNeeded": {"message": "Mise à jour de l'extension : recharge-la dans la page des extensions"},
   "extOpenGuide": {"message": "Comment la recharger"}
 }

@@ -78,6 +78,8 @@ running on `127.0.0.1`. Plain JavaScript, no build step, no remote code.
   on selected text (also a popup button): picker with checkboxes, type/extension/text filters,
   sent to the app in one request (`/add-many`; more than 20 links → one confirmation in the
   app). Referer and cookies only for links of the page's own site.
+- **Download as CBZ** (same page, app 0.2.19 or later): the checked images are sent as one group;
+  the app downloads them and makes a single `.cbz`, pages sorted by name.
 - **Cookies** (optional): sent only if enabled, and only for the listed sites (empty list = all
   sites).
 

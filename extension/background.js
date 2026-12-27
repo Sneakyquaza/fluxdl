@@ -386,7 +386,7 @@ function cleanLinks(raw) {
   for (const l of raw) {
     if (!l || typeof l.url !== "string" || l.url.length > MAX_URL || !isLink(l.url) || seen.has(l.url)) continue;
     seen.add(l.url);
-    out.push({ url: l.url, text: typeof l.text === "string" ? l.text.slice(0, 200) : "", media: l.media === true, dl: l.dl === true });
+    out.push({ url: l.url, text: typeof l.text === "string" ? l.text.slice(0, 200) : "", media: l.media === true, img: l.img === true, dl: l.dl === true });
     if (out.length >= MAX_LINKS) break;
   }
   return out;
@@ -426,13 +426,9 @@ async function onMenuClick(info, tab) {
 }
 api.contextMenus.onClicked.addListener((info, tab) => whileSending(() => onMenuClick(info, tab)));
 
-// Liens choisis dans la page de choix → appli en un envoi (/add-many, ~1,5 Mo au plus par envoi) ;
-// référent et cookies seulement pour les liens du même site que la page. Appli sans
-// /add-many (404) : state « old », la page envoie un par un.
-const MANY_BYTES = 1500000;
-async function sendMany(urls, referrer) {
-  if (!Array.isArray(urls)) return { error: "url" };
-  const settings = await getSettings();
+// Liens choisis dans la page de choix ; référent et cookies seulement pour ceux du même site que
+// la page.
+async function manyItems(urls, referrer, settings) {
   const page = isHttp(referrer) ? referrer : "";
   const items = [];
   for (const url of urls.slice(0, MAX_LINKS)) {
@@ -445,6 +441,16 @@ async function sendMany(urls, referrer) {
     }
     items.push(item);
   }
+  return items;
+}
+
+// → appli en un envoi (/add-many, ~1,5 Mo au plus par envoi). Appli sans /add-many (404) : state
+// « old », la page envoie un par un.
+const MANY_BYTES = 1500000;
+async function sendMany(urls, referrer) {
+  if (!Array.isArray(urls)) return { error: "url" };
+  const settings = await getSettings();
+  const items = await manyItems(urls, referrer, settings);
   if (!items.length) return { state: "bad", sent: 0 };
   let sent = 0;
   while (sent < items.length) {
@@ -461,6 +467,29 @@ async function sendMany(urls, referrer) {
     sent += batch.length;
   }
   return { state: "ok", sent };
+}
+
+// Images choisies → un seul .cbz, fait par l'appli (0.2.19 au moins : une appli plus ancienne
+// ignorerait la demande et prendrait les images une par une). Un seul envoi (l'appli refuse
+// au-delà de 2 Mio) : cookies en valeurs distinctes ; trop gros malgré tout → « toobig ».
+const CBZ_APP = "0.2.19";
+const CBZ_BYTES = 2000000;
+async function sendCbz(urls, referrer, name) {
+  if (!Array.isArray(urls)) return { error: "url" };
+  const settings = await getSettings();
+  const app = await ping(settings);
+  if (app.state !== "ok") return { state: app.state, sent: 0 };
+  if (compareVersions(app.data?.version, CBZ_APP) < 0) return { state: "oldapp", sent: 0 };
+  const items = (await manyItems(urls, referrer, settings)).filter((i) => isHttp(i.url));
+  if (!items.length) return { state: "bad", sent: 0 };
+  const cookies = [...new Set(items.map((i) => i.cookies).filter(Boolean))];
+  const of = items.map((i) => (i.cookies ? cookies.indexOf(i.cookies) : null));
+  items.forEach((i) => delete i.cookies);
+  const body = { items, cbz: { name: String(name || "").slice(0, 200), cookies, of } };
+  if (new TextEncoder().encode(JSON.stringify(body)).length > CBZ_BYTES) return { state: "toobig", sent: 0 };
+  const res = await callApp("/add-many", body, settings);
+  if (res.state !== "ok") return { state: res.state, status: res.status, sent: 0 };
+  return res.data?.status === "cbz" ? { state: "ok", sent: items.length } : { state: "oldapp", sent: 0 };
 }
 
 // ---- Messages du script de contenu et de la page de liens ----
@@ -508,6 +537,10 @@ async function handleMessage(msg, sender) {
       if (!fromOwnPage(sender)) return { error: "sender" };
       return sendMany(msg.urls, typeof msg.referrer === "string" ? msg.referrer : "");
     }
+    case "fluxdl-add-cbz": {
+      if (!fromOwnPage(sender)) return { error: "sender" };
+      return sendCbz(msg.urls, typeof msg.referrer === "string" ? msg.referrer : "", msg.name);
+    }
     case "fluxdl-open-picker": {
       // Bouton du popup : onglet actif donné par le popup
       if (!fromOwnPage(sender) || !Number.isInteger(msg.tabId)) return { error: "sender" };
@@ -537,7 +570,7 @@ async function handleMessage(msg, sender) {
   }
 }
 
-const SEND_TYPES = ["fluxdl-add", "fluxdl-video", "fluxdl-add-many"];
+const SEND_TYPES = ["fluxdl-add", "fluxdl-video", "fluxdl-add-many", "fluxdl-add-cbz"];
 api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const work = () => handleMessage(msg, sender);
   (SEND_TYPES.includes(msg?.type) ? whileSending(work) : work()).then(sendResponse, () => sendResponse({ error: "internal" }));

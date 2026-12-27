@@ -174,6 +174,8 @@ pub enum Kind {
         files: Option<Vec<usize>>,
         started: bool,
     },
+    /// Images d'une page web à réunir en un .cbz (`Entry.name`), après téléchargement.
+    Cbz(crate::cbz::Groupe),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -202,6 +204,16 @@ pub struct Entry {
     /// Limite propre à ce téléchargement en Mo/s (0 = aucune), en plus de la globale.
     #[serde(default)]
     pub speed_limit_mb: f32,
+}
+
+impl Entry {
+    /// Images d'une page réunies en un .cbz.
+    pub fn groupe(&self) -> Option<&crate::cbz::Groupe> {
+        match &self.kind {
+            Kind::Cbz(g) => Some(g),
+            _ => None,
+        }
+    }
 }
 
 /// Cookies du site perdus au redémarrage (jamais écrits sur le disque) : renvoyer le lien.

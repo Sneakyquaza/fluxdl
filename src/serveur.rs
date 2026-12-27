@@ -10,7 +10,8 @@
 //! fichier : réponse donnée après la décision de l'appli : 200 `added` / `already_active` (le
 //! navigateur peut abandonner sa copie), 409 `already_done` / `refused`, 503 `timeout` (rien
 //! d'ajouté).
-//! `POST /add-many` {items: [{url, referrer?, cookies?}]} (liens d'une page, `LOT_MAX` au plus,
+//! `POST /add-many` {items: [{url, referrer?, cookies?}], cbz?: {name, cookies, of}} (liens d'une
+//! page, `LOT_MAX` au plus ; `cbz` (0.2.19) : images à réunir en un seul .cbz, réponse « cbz »,
 //! mêmes contrôles par lien) → 200 `received` tout de suite (l'appli peut demander confirmation).
 //! `POST /focus` (2e instance seulement) : montre la fenêtre.
 //! `POST /pair` {nonce} (sans jeton, origine d'extension exigée) : appairage automatique. La 1re
@@ -75,6 +76,10 @@ pub struct Demande {
     /// `/add-many` : liens d'une page, ajoutés ensemble (`url` vide).
     #[serde(skip)]
     pub lot: Vec<Demande>,
+    /// `/add-many` avec `cbz` : les images de `lot` vont dans un seul .cbz de ce nom (pas encore
+    /// nettoyé : l'interface en fait un nom sûr, jamais un chemin).
+    #[serde(skip)]
+    pub cbz: Option<String>,
 }
 
 impl Demande {
@@ -91,14 +96,14 @@ impl PartialEq for Demande {
             &self.filename,
             &self.cookies,
             self.locale,
-            (&self.kind, &self.video_cookies, &self.lot),
+            (&self.kind, &self.video_cookies, &self.lot, &self.cbz),
         ) == (
             &o.url,
             &o.referrer,
             &o.filename,
             &o.cookies,
             o.locale,
-            (&o.kind, &o.video_cookies, &o.lot),
+            (&o.kind, &o.video_cookies, &o.lot, &o.cbz),
         )
     }
 }
@@ -467,6 +472,18 @@ pub fn traiter(
             #[derive(Deserialize)]
             struct Corps {
                 items: Vec<Demande>,
+                #[serde(default)]
+                cbz: Option<Cbz>,
+            }
+            /// `cookies` : valeurs distinctes ; `of` : pour chaque lien, laquelle (des centaines
+            /// d'images du même site tiennent ainsi dans un seul envoi).
+            #[derive(Deserialize)]
+            struct Cbz {
+                name: String,
+                #[serde(default)]
+                cookies: Vec<String>,
+                #[serde(default)]
+                of: Vec<Option<usize>>,
             }
             let Ok(c) = serde_json::from_slice::<Corps>(corps) else {
                 return avec(rep(400, r#"{"error":"bad body"}"#));
@@ -476,7 +493,14 @@ pub fn traiter(
             }
             // Fichiers et liens magnet seulement : ni vidéo, ni sonde, ni .torrent local.
             let mut lot: Vec<Demande> = Vec::new();
-            for d in c.items {
+            for (i, mut d) in c.items.into_iter().enumerate() {
+                if let Some(z) = &c.cbz {
+                    if d.url.trim().starts_with("magnet:") {
+                        return avec(rep(400, r#"{"error":"bad url"}"#));
+                    }
+                    let k = z.of.get(i).copied().flatten();
+                    d.cookies = k.and_then(|k| z.cookies.get(k).cloned());
+                }
                 if !lien_permis(&d) || d.kind.is_some() || d.video_cookies.is_some() || d.probe {
                     return avec(rep(400, r#"{"error":"bad url"}"#));
                 }
@@ -489,11 +513,16 @@ pub fn traiter(
             }
             let mut r = avec(rep(
                 200,
-                &serde_json::json!({ "ok": true, "status": "received", "count": lot.len() })
-                    .to_string(),
+                &serde_json::json!({
+                    "ok": true,
+                    "status": if c.cbz.is_some() { "cbz" } else { "received" },
+                    "count": lot.len(),
+                })
+                .to_string(),
             ));
             r.demande = Some(Demande {
                 lot,
+                cbz: c.cbz.map(|z| z.name),
                 ..Default::default()
             });
             r
@@ -933,6 +962,38 @@ mod tests {
             .collect();
         let trop = serde_json::json!({ "items": items }).to_string();
         assert_eq!(envoyer(&ext(J), "POST", "/add-many", &trop).code, 413);
+    }
+
+    /// `cbz` : mêmes contrôles, réponse « cbz » (l'extension sait que l'appli l'a compris), cookies
+    /// rendus à leur image, magnet refusé ; sans `cbz`, rien ne change.
+    #[test]
+    fn ajout_cbz() {
+        let corps = r#"{"items":[{"url":"https://a.b/2.jpg","referrer":"https://a.b/"},
+            {"url":"https://a.b/2.jpg"},{"url":"https://a.b/1.jpg"},{"url":"https://c.d/3.jpg"}],
+            "cbz":{"name":"../Tome 1","cookies":["s=1","s=2"],"of":[0,0,1,null]}}"#;
+        let r = envoyer(&ext(J), "POST", "/add-many", corps);
+        assert_eq!((r.code, r.corps.contains(r#""status":"cbz""#)), (200, true));
+        assert!(r.corps.contains(r#""count":3"#));
+        let d = r.demande.unwrap();
+        assert_eq!(d.cbz.as_deref(), Some("../Tome 1"));
+        let c: Vec<_> = d.lot.iter().map(|x| x.cookies.as_deref()).collect();
+        assert_eq!(c, [Some("s=1"), Some("s=2"), None]);
+        assert_eq!(envoyer(&ext("faux"), "POST", "/add-many", corps).code, 401);
+        let mut web = ext(J);
+        web[1].1 = "https://pirate.example".into();
+        assert_eq!(envoyer(&web, "POST", "/add-many", corps).code, 403);
+        for u in [
+            "magnet:?xt=urn:btih:abc",
+            "file:///etc/passwd",
+            "C:\\\\a.torrent",
+        ] {
+            let c = format!(r#"{{"items":[{{"url":"{u}"}}],"cbz":{{"name":"x"}}}}"#);
+            assert_eq!(envoyer(&ext(J), "POST", "/add-many", &c).code, 400, "{u}");
+        }
+        // Place de cookie hors de la liste : sans cookie, pas de panique.
+        let c = r#"{"items":[{"url":"https://a.b/1.jpg"}],"cbz":{"name":"x","of":[7]}}"#;
+        let r = envoyer(&ext(J), "POST", "/add-many", c);
+        assert_eq!(r.demande.unwrap().lot[0].cookies, None);
     }
 
     #[test]

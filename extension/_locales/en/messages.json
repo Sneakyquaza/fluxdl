@@ -119,6 +119,12 @@
   "pickExtsHint": {"message": "Extensions separated by commas, or a pattern with * and ?"},
   "pickSendOne": {"message": "Download 1 file"},
   "pickSendNone": {"message": "No file checked"},
+  "pickSendCbz": {"message": "Download as CBZ ($N$)", "placeholders": {"n": {"content": "$1", "example": "17"}}},
+  "pickCbzName": {"message": "CBZ name"},
+  "pickCbzHint": {"message": "The checked images, sorted by name (1, 2, 3…), in a single .cbz file. Other checked links are not included."},
+  "pickCbzSent": {"message": "$N$ image(s) sent: fluxdl makes a single CBZ file.", "placeholders": {"n": {"content": "$1", "example": "17"}}},
+  "pickCbzOldApp": {"message": "Update fluxdl (0.2.19 or later) to download as CBZ. Nothing was sent."},
+  "pickCbzTooBig": {"message": "Too many images for a single CBZ: check fewer. Nothing was sent."},
   "extReloadNeeded": {"message": "Extension update: reload it on the browser's extensions page"},
   "extOpenGuide": {"message": "How to reload"}
 }

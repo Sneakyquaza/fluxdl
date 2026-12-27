@@ -75,6 +75,9 @@ pub fn noter(
     let mut entree = e.clone();
     entree.cookies = None;
     entree.referrer = None;
+    if let Kind::Cbz(g) = &mut entree.kind {
+        g.pages.iter_mut().for_each(|p| p.cookies = None);
+    }
     h.retain(|t| t.entree.id != e.id);
     h.push(Trace {
         entree,
@@ -171,6 +174,14 @@ pub fn relancer(t: &Trace, id: u64) -> Entry {
         }
     } else {
         e.done = 0;
+    }
+    if let Kind::Cbz(g) = &mut e.kind {
+        // Tout repart dans un dossier neuf.
+        e.size = None;
+        *g = crate::cbz::Groupe::new(
+            std::mem::take(&mut g.pages),
+            e.name.as_deref().unwrap_or(""),
+        );
     }
     e
 }

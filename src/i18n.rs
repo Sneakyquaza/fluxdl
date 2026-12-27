@@ -393,6 +393,18 @@ const FR: &[(&str, &str)] = &[
         "Off: a torrent stops as soon as it is complete.",
         "Désactivé : un torrent s'arrête dès qu'il est complet.",
     ),
+    ("Create without these pages", "Créer sans ces pages"),
+    ("images missing:", "images en échec :"),
+    ("without", "sans"),
+    (
+        "Some images could not be downloaded.",
+        "Des images n'ont pas pu être téléchargées.",
+    ),
+    ("This is not an image.", "Ce n'est pas une image."),
+    (
+        "The CBZ could not be read back: the images are kept.",
+        "Le CBZ n'a pas pu être relu : les images sont gardées.",
+    ),
     ("Create a CBZ from images", "Créer un CBZ à partir d'images"),
     ("Create a CBZ", "Créer un CBZ"),
     (

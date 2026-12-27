@@ -329,7 +329,7 @@
     for (const el of document.querySelectorAll("img[src], video, audio, source[src]")) {
       if (!inSel(el)) continue;
       const url = el.tagName === "IMG" ? el.currentSrc || el.src : el.tagName === "SOURCE" ? el.src : mediaSrc(el);
-      if (url) add(url, el.alt || el.title, { media: true });
+      if (url) add(url, el.alt || el.title, { media: true, img: el.tagName === "IMG" });
     }
     if (sel) for (const m of sel.toString().matchAll(TEXT_LINK)) add(m[0].replace(/[).,;:!?\]]+$/, ""), "");
     return { links, page: location.href, title: document.title };

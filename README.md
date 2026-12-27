@@ -56,6 +56,9 @@ A free, open-source multi-connection download manager (Windows + Linux, single e
   files (asked on the first torrent, toggle in Settings, current user only).
 - **Browser extension** (below).
 
+### New in 0.2.19
+- **Web page to CBZ:** on the extension's link page (right-click a page → "Get the links of this page"), filter the images you want, **Select all**, then **Download as CBZ (17)**: fluxdl downloads the images and gives you a single `.cbz`, pages sorted by name (1, 2, … 10). It is one line in the list ("12 / 17 images"), survives a restart, and the images are deleted only once the `.cbz` has been written and read back. If an image fails, the line says which one, with **Retry** and **Create without these pages**.
+
 ### New in 0.2.18
 - **Images to CBZ:** turn a set of images (jpg, png, webp, gif, avif, bmp) into one `.cbz` comic file, in the order of their numbers (1, 2, … 10, not 1, 10, 2). Three ways in: the book button next to "Open a .torrent file", dropping images on the window, or "Create a CBZ" in the details of a finished image (takes every finished image of that folder). Pages can be moved, removed or added first; the images are stored untouched, and an existing file is never overwritten.
 

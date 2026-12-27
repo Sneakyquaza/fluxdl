@@ -105,6 +105,8 @@ struct Job {
     depart: (f64, u64),
     /// Plus haut débit lissé vu (statistiques).
     pointe: f64,
+    /// Images d'un groupe CBZ : faites, en échec.
+    cbz: Option<Arc<Mutex<cbz::Avance>>>,
 }
 
 impl Job {
@@ -118,6 +120,7 @@ impl Job {
             last: (0.0, 0, Vec::new()),
             depart: (0.0, 0),
             pointe: 0.0,
+            cbz: None,
         }
     }
 
@@ -492,6 +495,8 @@ pub struct App {
     outil_demande: std::cell::Cell<Option<(u64, Outil)>>,
     /// « Créer un CBZ » depuis cette image finie (même raison).
     cbz_demande: std::cell::Cell<Option<u64>>,
+    /// Action d'un bouton du panneau de détail sur cette entrée (même raison).
+    acte_demande: std::cell::Cell<Option<(u64, Act)>>,
     /// Empreinte collée pour la comparer à celle calculée.
     sha_colle: std::cell::RefCell<String>,
     /// Le sélecteur de dossier ouvert choisit le dossier de cette catégorie (tri par type).
@@ -591,6 +596,7 @@ impl App {
             resultats: HashMap::new(),
             outil_demande: Default::default(),
             cbz_demande: Default::default(),
+            acte_demande: Default::default(),
             sha_colle: Default::default(),
             picker_cat: None,
             historique: Vec::new(),
@@ -783,6 +789,38 @@ impl App {
                 attente.push(d);
             }
         }
+    }
+
+    /// Images d'une page à réunir en un .cbz (bouton de la page de liens de l'extension : clic
+    /// explicite, pas de confirmation) : une seule entrée, dans le dossier de téléchargement (pas
+    /// de tri par type). Même groupe déjà dans la file et pas fini : le montrer.
+    fn ajouter_cbz(&mut self, lot: Vec<Demande>, nom: &str) {
+        let referent = lot.iter().find_map(|d| d.referrer.clone());
+        let pages = lot
+            .into_iter()
+            .map(|d| cbz::Page {
+                referent: d.referrer.is_some() && d.referrer == referent,
+                url: d.url.trim().to_string(),
+                cookies: d.cookies,
+            })
+            .collect();
+        let dir = PathBuf::from(&self.settings.folder);
+        let nom = engine::unique_name(&dir, &cbz::nom_fichier(nom));
+        let g = cbz::Groupe::new(pages, &nom);
+        let urls = |g: &cbz::Groupe| g.pages.iter().map(|p| p.url.clone()).collect::<Vec<_>>();
+        if let Some(e) = self.entries.iter().find(|e| {
+            !matches!(e.status, Status::Done | Status::Canceled)
+                && matches!(&e.kind, Kind::Cbz(x) if urls(x) == urls(&g))
+        }) {
+            self.selected = Some(e.id);
+            self.tab = Tab::Downloads;
+            return;
+        }
+        let url = g.pages.first().map(|p| p.url.clone()).unwrap_or_default();
+        let e = self.nouvelle(url, Kind::Cbz(g));
+        e.name = Some(nom);
+        e.referrer = referent;
+        self.last_save = f64::NEG_INFINITY;
     }
 
     /// Ajoute les liens d'un lot : fichiers dans la file (tri par type au nom donné par la
@@ -1150,6 +1188,7 @@ impl App {
             e.name.clone(),
             ctl.clone(),
         );
+        let mut groupe = None;
         let h = match e.kind.clone() {
             // Cookies en mémoire seulement : après un redémarrage, il faut renvoyer le lien.
             Kind::Http if e.login && e.cookies.is_none() => {
@@ -1227,6 +1266,18 @@ impl App {
                     video::telecharger(&o, &url, &dir, &tache, f, n, &c)
                 })
             }
+            Kind::Cbz(g) => {
+                let av = Arc::new(Mutex::new(cbz::Avance {
+                    faites: 0,
+                    manque: if g.sans { g.manque.clone() } else { Vec::new() },
+                }));
+                groupe = Some(av.clone());
+                let (r, n) = (e.referrer.clone(), e.connections);
+                let nom = name.unwrap_or_else(|| cbz::nom_fichier(""));
+                std::thread::spawn(move || {
+                    cbz::telecharger(&g, &dir, &nom, r.as_deref(), n, &c, &av)
+                })
+            }
             Kind::Torrent {
                 hash,
                 files,
@@ -1243,6 +1294,7 @@ impl App {
         };
         let mut job = Job::new(ctl, Some(h));
         job.depart = (self.now, e.done);
+        job.cbz = groupe;
         self.jobs.insert(e.id, job);
     }
 
@@ -1291,7 +1343,14 @@ impl App {
             if let Kind::Torrent { started, .. } = &mut e.kind {
                 *started |= l.size.is_some();
             }
-            if !j.handle.as_ref().is_some_and(|h| h.is_finished()) {
+            // Lu avant l'avancement du groupe : rien ne s'y ajoute une fois le fil fini.
+            let termine = j.handle.as_ref().is_some_and(|h| h.is_finished());
+            if let (Kind::Cbz(g), Some(av), true) = (&mut e.kind, &j.cbz, j.handle.is_some()) {
+                let a = av.lock().unwrap_or_else(|e| e.into_inner());
+                g.faites = a.faites;
+                g.manque.clone_from(&a.manque);
+            }
+            if !termine {
                 continue;
             }
             let r = j
@@ -1304,10 +1363,16 @@ impl App {
             e.status = match r {
                 Some(Ok(Outcome::Done(p))) => {
                     // Nom final (« nom (1).ext » si un fichier du même nom est apparu entre-temps).
-                    if e.kind == Kind::Http {
+                    if matches!(e.kind, Kind::Http | Kind::Cbz(_)) {
                         if let Some(n) = p.file_name() {
                             e.name = Some(n.to_string_lossy().into_owned());
                         }
+                    }
+                    // Taille du .cbz, posée par le fil juste avant de finir.
+                    if let Kind::Cbz(g) = &mut e.kind {
+                        g.pages.iter_mut().for_each(|p| p.cookies = None);
+                        let l = j.ctl.lock();
+                        (e.size, e.done) = (l.size, l.done());
                     }
                     // Marque « venu d'Internet » (Windows) ; un dossier seulement pour un torrent
                     // (yt-dlp sans chemin final renvoie le dossier de téléchargement).
@@ -2786,6 +2851,13 @@ impl App {
                     (Icone::Dossier, "Open folder", Act::Folder),
                     (Icone::Fermer, "Cancel", Act::Cancel),
                 ],
+                // Des images manquent (pas toutes) : réessayer, ou s'en passer.
+                Status::Failed(_) if e.groupe().is_some_and(sans_possible) => &[
+                    (Icone::Actualiser, "Retry", Act::Resume),
+                    (Icone::Livre, "Create without these pages", Act::SansPages),
+                    (Icone::Dossier, "Open folder", Act::Folder),
+                    (Icone::Fermer, "Cancel", Act::Cancel),
+                ],
                 Status::Failed(m) if m == engine::ERR_EXPIRE => &[
                     (Icone::Lien, "Update the link", Act::NouveauLien),
                     (Icone::Dossier, "Open folder", Act::Folder),
@@ -2849,12 +2921,24 @@ impl App {
                 }
                 bx -= 2.0;
             }
+            // .cbz fini : l'ouvrir.
+            if e.groupe().is_some() && e.status == Status::Done {
+                bx -= 30.0;
+                let b = Rect::from_min_size(pos2(bx, r.top() + 11.0), Vec2::splat(30.0));
+                let id = rep.id.with("ouvrir");
+                if bouton_icone_ici(ui, b, id, Icone::Livre, t(l, "Open")).clicked() {
+                    action = Some(Act::Ouvrir);
+                }
+                bx -= 2.0;
+            }
             let g = ligne(ui, nom, demi(14.5), TEXTE, bx - 10.0 - x0);
             p.galley(pos2(x0, r.top() + 26.0 - g.size().y / 2.0), g, TEXTE);
             let frac = match (e.size, e.status == Status::Done) {
                 (_, true) => 1.0,
                 (Some(s), _) if s > 0 => e.done as f32 / s as f32,
-                _ => 0.0,
+                _ => e
+                    .groupe()
+                    .map_or(0.0, |g| g.faites as f32 / g.pages.len().max(1) as f32),
             };
             let fa = anim::valeur(ui.ctx(), egui::Id::unique(("progres", e.id)), frac, 0.4);
             let barre = Rect::from_min_size(pos2(x0, r.top() + 42.0), vec2(x1 - x0, 9.0));
@@ -2866,6 +2950,9 @@ impl App {
             let ym = r.top() + 66.0;
             let pr = pastille(ui, pos2(x0, ym), etat, ce);
             let gauche = match (&e.status, e.size) {
+                _ if e.groupe().is_some_and(|g| !autre_echec(e, g)) => {
+                    e.groupe().map_or(String::new(), |g| bilan_groupe(l, e, g))
+                }
                 (Status::Failed(m), _) => crate::i18n::erreur(l, m).0,
                 (_, Some(s)) if e.status == Status::Done => octets(s),
                 // En cours, le pourcentage cède la place au débit et au temps restant.
@@ -2880,6 +2967,8 @@ impl App {
             };
             let cg = if matches!(e.status, Status::Failed(_)) {
                 mix(DANGER, TEXTE2, 0.35)
+            } else if e.status == Status::Done && e.groupe().is_some_and(|g| !g.manque.is_empty()) {
+                ATTENTION
             } else {
                 TEXTE2
             };
@@ -2965,6 +3054,12 @@ impl App {
             {
                 (t(l, "Reconnecting…"), ATTENTION)
             }
+            Status::Running
+                if e.groupe()
+                    .is_some_and(|g| g.faites + g.manque.len() >= g.pages.len()) =>
+            {
+                (t(l, "Creating the CBZ…"), ACCENT)
+            }
             Status::Running => (t(l, "Downloading"), ACCENT),
             Status::Paused => (t(l, "Paused"), ATTENTION),
             Status::Done => (t(l, "Completed"), SUCCES),
@@ -2995,8 +3090,26 @@ impl App {
             Act::Resume => {
                 // Même contrôle qu'au lancement : un .part effacé à la main n'est pas recréé.
                 let e = &mut self.entries[i];
+                if let (Kind::Cbz(g), Status::Failed(_)) = (&mut e.kind, &e.status) {
+                    g.sans = false;
+                    g.manque.clear();
+                }
                 e.status = Status::Queued;
                 store::au_lancement(e);
+            }
+            Act::SansPages => {
+                let e = &mut self.entries[i];
+                if let Kind::Cbz(g) = &mut e.kind {
+                    g.sans = true;
+                    e.status = Status::Queued;
+                    self.last_save = f64::NEG_INFINITY;
+                }
+            }
+            Act::Ouvrir => {
+                let e = &self.entries[i];
+                if let Some(n) = &e.name {
+                    open_folder(&Path::new(&e.dir).join(n));
+                }
             }
             Act::NouveauLien => {
                 if self.modale.is_none() {
@@ -3258,6 +3371,9 @@ impl App {
                 ui.label(egui::RichText::new(d).font(regulier(12.0)).color(TEXTE3));
             }
         }
+        if let Some(g) = e.groupe() {
+            self.detail_groupe(ui, e, g);
+        }
         // Limite propre au téléchargement (en plus de la globale) ; torrents : globale seulement ;
         // rien pour un téléchargement fini, échoué ou annulé.
         ui.add_space(14.0);
@@ -3299,6 +3415,15 @@ impl App {
                     .color(ATTENTION),
                 );
             }
+        }
+        // Groupe CBZ : pas de carte ni de connexions (une série de petits fichiers).
+        if e.groupe().is_some() {
+            let j = self.jobs.get(&e.id);
+            if let Some(j) = j.filter(|j| j.history.iter().any(|v| *v > 0.0)) {
+                ui.add_space(20.0);
+                self.detail_courbe(ui, e, j);
+            }
+            return;
         }
         // Fini : durée et vitesse moyenne de la dernière passe (notées dans l'historique).
         let bilan = self
@@ -3707,6 +3832,57 @@ impl App {
             Some(Err(m)) => message(ui, crate::i18n::tr(l, m), DANGER),
             None => {}
         }
+    }
+
+    /// Groupe CBZ : images faites ; celles qui manquent avec leur raison, et quoi en faire.
+    fn detail_groupe(&self, ui: &mut Ui, e: &Entry, g: &cbz::Groupe) {
+        let l = self.settings.lang;
+        ui.add_space(12.0);
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(bilan_groupe(l, e, g))
+                    .font(moyen(13.5))
+                    .color(TEXTE),
+            )
+            .wrap(),
+        );
+        if g.manque.is_empty() || e.status == Status::Running {
+            return;
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("cbz-manque")
+            .max_height(130.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for (i, m) in &g.manque {
+                    let m = crate::i18n::erreur(l, m).0;
+                    ui.label(
+                        egui::RichText::new(format!("{} : {m}", g.nom(*i)))
+                            .font(regulier(12.5))
+                            .color(TEXTE2),
+                    );
+                }
+            });
+        if !matches!(e.status, Status::Failed(_)) {
+            return;
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let sans = (Icone::Livre, "Create without these pages", Act::SansPages);
+            let boutons = [(Icone::Actualiser, "Retry", Act::Resume)]
+                .into_iter()
+                .chain(sans_possible(g).then_some(sans));
+            for (i, nom, acte) in boutons {
+                let nom = t(l, nom);
+                let g = ui.painter().layout_no_wrap(nom.into(), demi(13.5), TEXTE);
+                let taille = vec2(g.size().x + 50.0, 32.0);
+                if bouton_secondaire(ui, nom, Some(i), taille).clicked() {
+                    self.acte_demande.set(Some((e.id, acte)));
+                }
+            }
+        });
     }
 
     /// Courbe du débit, en bas du panneau de détail.
@@ -5230,6 +5406,9 @@ enum Act {
     /// Lien de page web : l'ouvrir dans le navigateur.
     Navigateur,
     Folder,
+    /// .cbz fini : l'ouvrir ; images manquantes : le créer sans elles.
+    Ouvrir,
+    SansPages,
     Pause,
     Resume,
     /// Fichier partiel introuvable : repartir de zéro.
@@ -5268,6 +5447,11 @@ impl eframe::App for App {
             self.bench.shown = now;
         }
         self.suivre_outils();
+        if let Some((id, a)) = self.acte_demande.take() {
+            if let Some(i) = self.entries.iter().position(|e| e.id == id) {
+                self.act(i, a);
+            }
+        }
         if let Some(rx) = &self.picker {
             match rx.try_recv() {
                 Ok(d) => {
@@ -5305,7 +5489,10 @@ impl eframe::App for App {
         let reduite = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         for d in recus {
             if !d.lot.is_empty() {
-                self.recevoir_lot(d.lot);
+                match &d.cbz {
+                    Some(nom) => self.ajouter_cbz(d.lot, nom),
+                    None => self.recevoir_lot(d.lot),
+                }
                 continue;
             }
             // 2e instance lancée sans lien : montrer la fenêtre.
@@ -5630,7 +5817,13 @@ impl eframe::App for App {
         }
         // Fichier partiel du .cbz effacé par son fil (gros fichier, disque chargé : 10 s au plus).
         let fin = std::time::Instant::now() + Duration::from_secs(10);
-        while cbz.as_ref().is_some_and(|h| !h.is_finished()) && std::time::Instant::now() < fin {
+        while (cbz.as_ref().is_some_and(|h| !h.is_finished())
+            || self
+                .jobs
+                .values()
+                .any(|j| j.cbz.is_some() && j.handle.as_ref().is_some_and(|h| !h.is_finished())))
+            && std::time::Instant::now() < fin
+        {
             std::thread::sleep(Duration::from_millis(20));
         }
         if let Some(exe) = &self.relance {
@@ -5648,7 +5841,9 @@ fn montrer(ctx: &egui::Context) {
 
 /// Même lien déjà dans la file (fini : seulement si le fichier est encore là ; annulé : non).
 fn deja_en_file(e: &Entry, url: &str) -> bool {
+    // Un groupe CBZ a l'adresse de sa 1re image : ce n'est pas cette image.
     e.url == url
+        && e.groupe().is_none()
         && match &e.status {
             Status::Done => e
                 .name
@@ -5676,6 +5871,7 @@ fn delete_parts(e: &Entry, annule: bool) {
             }
             let _ = std::fs::remove_file(torrent::garde(hash));
         }
+        Kind::Cbz(g) if annule => g.effacer(Path::new(&e.dir)),
         _ => {}
     }
 }
@@ -5695,7 +5891,52 @@ fn type_de(e: &Entry, nom: &str) -> TypeFichier {
         Kind::Video { quality, .. } if quality.audio() => TypeFichier::Son,
         Kind::Video { .. } => TypeFichier::Video,
         Kind::Torrent { .. } => TypeFichier::Torrent,
+        Kind::Cbz(_) => TypeFichier::Image,
         Kind::Http => TypeFichier::de(nom),
+    }
+}
+
+/// Des images manquent, mais pas toutes : un .cbz sans elles a un sens.
+fn sans_possible(g: &cbz::Groupe) -> bool {
+    !g.manque.is_empty() && g.manque.len() < g.pages.len()
+}
+
+/// Échec du groupe qui n'est pas une image manquante (disque plein…) : message habituel.
+fn autre_echec(e: &Entry, g: &cbz::Groupe) -> bool {
+    matches!(e.status, Status::Failed(_)) && g.manque.is_empty()
+}
+
+/// « 12 / 17 images » ; pages manquantes dites, en échec comme dans un .cbz fini sans elles.
+fn bilan_groupe(l: Lang, e: &Entry, g: &cbz::Groupe) -> String {
+    let n = g.pages.len();
+    let manque = || {
+        let noms: Vec<String> = g.manque.iter().map(|m| g.nom(m.0)).collect();
+        noms.join(", ")
+    };
+    match &e.status {
+        Status::Done if g.manque.is_empty() => {
+            format!(
+                "{n} {}, {}",
+                compte(l, n, "images"),
+                octets(e.size.unwrap_or(0))
+            )
+        }
+        Status::Done => format!(
+            "{} / {n} {}, {} {}",
+            n - g.manque.len(),
+            compte(l, n, "images"),
+            t(l, "without"),
+            manque()
+        ),
+        Status::Failed(_) if !g.manque.is_empty() => {
+            format!(
+                "{} / {n} {} {}",
+                g.manque.len(),
+                t(l, "images missing:"),
+                manque()
+            )
+        }
+        _ => format!("{} / {n} {}", g.faites, compte(l, n, "images")),
     }
 }
 
@@ -6431,6 +6672,112 @@ mod tests {
         let suivi = f.tache.as_ref().unwrap().suivi.clone();
         app.modale = None;
         assert!(suivi.stop.load(Ordering::Relaxed));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Groupe CBZ venu de l'extension : une seule entrée malgré les gros lots et le tri par type,
+    /// une image en échec la bloque, réessayer la finit ; un passage dans l'historique et les
+    /// stats ; annuler n'efface que le groupe.
+    #[test]
+    fn groupe_cbz() {
+        use crate::cbz::tests::{jpg, servir, site};
+        let d = std::env::temp_dir().join(format!("fluxdl-test-groupe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Some(d.join("cap")), None);
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+        app.capture = None;
+        app.entries.clear();
+        app.jobs.clear();
+        app.historique.clear();
+        app.stats = Stats::default();
+        app.settings.folder = d.display().to_string();
+        app.settings.sort_by_type = true;
+        app.settings.auto_extract = true;
+        let (base, r) = site();
+        let lot: Vec<Demande> = (1..=25u8)
+            .rev()
+            .map(|n| {
+                if n != 7 {
+                    servir(&r, &format!("/{n}.jpg"), "image/jpeg", jpg(n));
+                }
+                Demande {
+                    url: format!("{base}/{n}.jpg"),
+                    referrer: Some(format!("{base}/page")),
+                    cookies: Some("s=SECRET".into()),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        app.ajouter_cbz(lot.clone(), "../Tome 1");
+        app.ajouter_cbz(lot.clone(), "autre nom");
+        assert_eq!(app.entries.len(), 1);
+        assert!(app.modale.is_none() && app.lots.is_empty());
+        assert_eq!(app.entries[0].name.as_deref(), Some("_Tome 1.cbz"));
+        assert!(!deja_en_file(&app.entries[0], &app.entries[0].url));
+        let mut t = 0.0;
+        let mut finir = |app: &mut App| loop {
+            t += 1.0;
+            app.now = t;
+            app.schedule(t);
+            if !matches!(app.entries[0].status, Status::Queued | Status::Running) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        finir(&mut app);
+        let e = &app.entries[0];
+        assert_eq!(e.status, Status::Failed(cbz::ERR_MANQUE.into()));
+        let g = e.groupe().unwrap();
+        assert!(g.faites == 24 && sans_possible(g));
+        assert_eq!(
+            bilan_groupe(Lang::Fr, e, g),
+            "1 / 25 images en échec : 7.jpg"
+        );
+        // Gardé dans la file, sans les cookies ; relu tel quel.
+        store::save_queue(&d, "q.json", &app.entries, &[]);
+        let txt = std::fs::read_to_string(d.join("q.json")).unwrap();
+        assert!(!txt.contains("SECRET"));
+        let (lues, inconnues) = store::load_queue(&d, "q.json");
+        assert!(inconnues.is_empty() && lues.len() == 1);
+        assert_eq!(lues[0].groupe().unwrap().manque, g.manque);
+        app.entries = lues;
+        servir(&r, "/7.jpg", "image/jpeg", jpg(7));
+        app.act(0, Act::Resume);
+        finir(&mut app);
+        let e = &app.entries[0];
+        assert_eq!(e.status, Status::Done);
+        assert!(e.groupe().unwrap().manque.is_empty());
+        let n = std::fs::metadata(d.join("_Tome 1.cbz")).unwrap().len();
+        assert_eq!(e.size, Some(n));
+        assert_eq!(app.historique.len(), 1);
+        assert!(app.historique[0].entree.referrer.is_none());
+        assert_eq!((app.stats.reussis, app.stats.octets), (1, n));
+        let restes = |d: &Path| {
+            let mut v: Vec<_> = std::fs::read_dir(d)
+                .unwrap()
+                .map(|f| cbz::nom(&f.unwrap().path()))
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(restes(&d), ["_Tome 1.cbz", "q.json"]);
+        // Depuis l'historique : groupe neuf, autre dossier de travail.
+        let x = historique::relancer(&app.historique[0], 99);
+        assert_ne!(x.groupe().unwrap().travail, e.groupe().unwrap().travail);
+        // Annulé après un échec : les images du groupe partent, rien d'autre.
+        crate::cbz::tests::retirer(&r, "/7.jpg");
+        app.ajouter_cbz(lot, "Tome 2");
+        app.entries.swap(0, 1);
+        finir(&mut app);
+        assert!(restes(&d).len() == 3);
+        let id = app.entries[0].id;
+        app.capture = Some((d.join("cap"), 0));
+        app.annuler(id, true);
+        assert_eq!(restes(&d), ["_Tome 1.cbz", "q.json"]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

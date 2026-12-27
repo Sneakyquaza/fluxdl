@@ -86,8 +86,8 @@ async function callApp(path, body, settings) {
     const map = { 200: "ok", 400: "bad", 401: "unpaired", 403: "origin", 409: "kept", 413: "bad", 429: "rate", 503: "kept" };
     let state = map[res.status] ?? "error";
     // Appli 0.2.3+ : « ok » seulement si le lien est ajouté ou déjà en cours (received : liens
-    // d'une page reçus, l'appli peut encore demander confirmation)
-    if (state === "ok" && typeof data?.status === "string" && !["added", "already_active", "received"].includes(data.status)) {
+    // d'une page reçus, l'appli peut encore demander confirmation ; cbz : images à réunir)
+    if (state === "ok" && typeof data?.status === "string" && !["added", "already_active", "received", "cbz"].includes(data.status)) {
       state = "kept";
     }
     return { state, status: res.status, data };
